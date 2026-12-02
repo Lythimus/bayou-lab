@@ -1,0 +1,22 @@
+# Build order and candidate list. Holds unverified notes on methods, endpoints and papers, so it
+# stays out of the public snapshot, as in bayou.
+ROADMAP.md
+
+# Literature reviews and research reports behind the roadmap: unverified, same reason.
+research/
+
+# Model weights, training sets and downloaded rasters are regenerated or fetched per analysis.
+*.nc
+*.tif
+*.tiff
+*.h5
+*.pt
+*.ckpt
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+.DS_Store

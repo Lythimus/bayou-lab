@@ -1,0 +1,21 @@
+{
+  "name": "bayou-lab",
+  "description": "Environmental-justice data science for Louisiana and the Gulf South, companion to the bayou plugin: analyses that turn raw satellite, sensor, monitor and model data into new estimates with stated uncertainty and pre-declared validation, as opposed to bayou's retrieval of published records. Currently archived EarthScope infrasound and seismic low-frequency spectra with before/after peak comparison and infrasound-seismic coherence (lf-acoustic-baselines), single-site bearing inference for low-frequency tonals ranked against LDEQ ERIC release points (lf-source-locate), matched with-fill and without-fill HEC-RAS 2D runs of an existing flood model to screen whether raising a parcel pushes water onto its neighbors (hecras-fill-scenario; needs Windows and an installed HEC-RAS), and TROPOMI NO2 plume NOx estimates for large isolated plants with Empa's ddeq, compared with CAMPD CEMS and LDEQ ERIC reported NOx (satellite-nox). Outputs are leads and inference, never violation evidence. Requires the bayou plugin.",
+  "version": "0.1.0",
+  "author": {
+    "name": "josephcoco"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "environmental-justice",
+    "louisiana",
+    "data-science",
+    "infrasound",
+    "remote-sensing",
+    "air-quality",
+    "citizen-science",
+    "flooding",
+    "hec-ras",
+    "satellite"
+  ]
+}

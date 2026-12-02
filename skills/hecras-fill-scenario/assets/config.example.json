@@ -1,0 +1,16 @@
+{
+  "hecras_dir": "C:\\Program Files (x86)\\HEC-RAS 7.0.2",
+  "source_project": "C:\\models\\mymodel\\work",
+  "geometry_hdf": "C:\\models\\mymodel\\no-tables\\MyModel.g01.hdf",
+  "output_dir": "C:\\models\\mymodel\\scenario-fill",
+  "plan": "03",
+  "outline_geojson": "C:\\models\\mymodel\\fill_outline.geojson",
+  "pad_elevation_ft": 10.0,
+  "terrain_hdf": "Terrain\\Terrain.hdf",
+  "terrain_raster": "Terrain.dem.tif",
+  "remove_connections": [],
+  "keep_inside_connections": [],
+  "setback_connections": [],
+  "setback_ft": 100,
+  "map_note": "PRELIMINARY. Not checked by a hydraulic engineer."
+}

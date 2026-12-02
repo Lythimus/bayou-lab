@@ -1,0 +1,7 @@
+ras-commander[compute]==0.124.0
+h5py==3.16.0
+numpy==2.4.6
+rasterio==1.4.4
+shapely==2.2.0
+scipy==1.17.1
+matplotlib==3.11.2

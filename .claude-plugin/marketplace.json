@@ -1,0 +1,14 @@
+{
+  "name": "bayou-lab",
+  "owner": {
+    "name": "josephcoco"
+  },
+  "description": "Environmental-justice data science companion to the bayou plugin.",
+  "plugins": [
+    {
+      "name": "bayou-lab",
+      "source": "./",
+      "description": "EJ data science for Louisiana and the Gulf South: derived estimates from satellite, sensor, monitor and flood-model data, with pre-declared validation. Requires bayou."
+    }
+  ]
+}
