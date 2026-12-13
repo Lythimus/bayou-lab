@@ -6,7 +6,8 @@ Environmental-justice data science for Louisiana and the Gulf South. A companion
 bayou retrieves what agencies and companies publish (permits, inventories, enforcement records) and
 turns it into comments. bayou-lab computes things nobody has published: spectra and bearing
 inference from archived infrasound, flood-model runs of a fill scenario nobody modeled,
-satellite-versus-reported NOx comparisons for large plants, and, on the roadmap, satellite-derived
+satellite-versus-reported NOx comparisons for large plants, source apportionment of speciated
+monitor records, and, on the roadmap, satellite-derived
 NO₂ surfaces, flaring and subsidence time series. Every output
 states how much weight it can bear.
 
@@ -49,7 +50,8 @@ Each SKILL.md opens with a **Validation status** section that gives each subcomm
 | `failed` | Failed its pre-declared test. Prints `UNVALIDATED`; nothing it gives is reported as a finding. |
 
 Pass rules are written before a test runs, and changes made after seeing a result are labeled post
-hoc. `lf-source-locate` publishes two failed validations in full. That is the standard here.
+hoc. `lf-source-locate` publishes two failed validations in full, `satellite-nox` two more, and `satellite-flaring` one. That is
+the standard here.
 
 ## Skills
 
@@ -57,7 +59,12 @@ hoc. `lf-source-locate` publishes two failed validations in full. That is the st
 |---|---|
 | `lf-acoustic-baselines` | Archived infrasound (BDF) and seismic spectra near a point from EarthScope: station epochs and instrument changes, MUSTANG and miniSEED PSDs, season-matched before/after peak comparison, infrasound↔seismic coherence, ComCat events |
 | `lf-source-locate` | Bearing inference for a low-frequency tonal at one infrasound site: wind-conditioned bearing posterior and arc with permutation test, ERIC release points (via bayou) ranked against it, hourly features CSV seam; 2011–12 TA arrival-time locator for impulsive events (cross-spectral `bearing` and `tdoa` failed validation, diagnostic only) |
-| `satellite-nox` | NOx emission estimates for a large, isolated plant from TROPOMI NO₂ plumes (Empa ddeq, cross-sectional flux with the Kuhlmann et al. 2026 settings), read pixel-window by pixel-window from AWS Open Data, compared with CAMPD hourly CEMS summed within 30 km (and LDEQ ERIC as context), with neighbour, size-floor and sampling flags (needs free ECMWF CDS and Copernicus Data Space accounts; exploratory until its reproduction test passes) |
+| `satellite-nox` | NOx emission estimates for a large, isolated plant from TROPOMI NO₂ plumes (Empa ddeq, cross-sectional flux with the Kuhlmann et al. 2026 settings), read pixel-window by pixel-window from AWS Open Data, compared with CAMPD hourly CEMS summed within 30 km (and LDEQ ERIC as context), with neighbour, size-floor and sampling flags (needs free ECMWF CDS and Copernicus Data Space accounts; reproduces the published estimates; failed its comparison with stack monitors, so it prints `UNVALIDATED`) |
+| `sensor-collocation` | Collocation audit of low-cost sensors (PurpleAir and similar) against an FRM/FEM monitor with EPA sensortoolkit 1.1.0: EPA's performance-target metrics at 1 and 24 hours, scored against EPA's non-regulatory targets, with a humidity split and the CAMRA uncertainty block for public release (reproduces all 48 values of EPA's published case study) |
+| `source-apportionment` | Receptor-model source apportionment of public speciated monitors (PAMS VOCs, speciated PM2.5) with EPA ESAT, the open successor to PMF 5.0: PMF5's uncertainty, below-detection and missing-value rules applied to bayou's reference-schema rows, Q/Qexp by factor count, factor profiles and contributions, bootstrap mapping by PMF5's rule; an experimental sampler-by-period layout for one-compound fenceline networks (Method 325 benzene); factors are named only by resemblance and never as a facility (reproduces EPA's published PMF5 Baton Rouge example; the bayou-row builder failed its AQS rebuild test, so results from bayou rows print `UNVALIDATED`) |
+| `satellite-flaring` | Daytime gas-flare detection at a facility from Sentinel-2 L1C with the DAFI v2 rule (NHI_SWNIR and the extreme-pixel test on top-of-atmosphere radiance), occurrence frequency over years of overpasses and 25 m site grouping, read as small windows through Copernicus Data Space's Sentinel Hub (free account); lists DAFI's published catalogue sites near a point and lines detections up against reported flaring events from bayou (MSI only; failed its first recall test against DAFI's catalogue, then passed a second, truncation-aware test, but that rule was written after the failure, so it counts as exploratory rather than tested; so is the comparison with reported events) |
+| `surface-no2` | Daily-maximum surface NO₂ on a 0.01° grid for the Texas–Louisiana Gulf South, rebuilding Murray et al. (ACS ES&T Air 2026) from the article: TEMPO V04 hourly columns made into daily and neighbourhood statistics, gridMET, GEOS-CF, AlphaEarth embeddings and land, road and population layers, fit to AQS daily maxima with LightGBM under location-grouped CV; adds a no-satellite baseline, cloud screening, near-road monitors held out, and 90% intervals checked on held-out monitors (pass rule passed 2026-12-10: CV RMSE 6.76 ppb paper configuration, 5.99 shipped against 6.22 without TEMPO; near-road and intervals not validated); `predict` writes a daily grid for a parish or box after a feature-parity check at a training monitor |
+| `no2-exposure` | Who lives where modeled NO₂ is highest, from a `surface-no2` grid: population-weighted NO₂ per 2020 Census block group and tract with ACS race, ethnicity, poverty and age and CDC SVI, each group's mean, each block group's worst days; rings 0–1 and 1–3 miles around facilities over 100 tons/yr NOx against the rest of the parish; monitor-siting ranks by POD and QR pivoting with the daily field exported for mrDMDcc (inherits the grid's tier; siting pass rule declared 2026-12-10, not yet run) |
 | `hecras-fill-scenario` | Whether raising a parcel (fill, a building pad, a development) pushes floodwater onto its neighbors: builds matched control and fill copies of an existing HEC-RAS 2D model, runs both headlessly, refuses to report unless both runs and the fill pass quality gates, and compares peak water level cell by cell by distance and direction (Windows and HEC-RAS required; exploratory) |
 
 ## Boundary with bayou

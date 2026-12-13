@@ -8,8 +8,9 @@ Boundary table says what belongs here versus in bayou.
 
 Every commit is public once pushed.
 
-- No employer, institution or network details, and nothing produced with employer compute,
-  accounts, cloud quota or data. This is personal work.
+- No employer, institution or network details, and no employer accounts, cloud quota or data.
+  Results computed on the user's own machine, or kept on its data share, may be published. This
+  is personal work, unless stated otherwise in ~/.claude/bayou-profile.md.
 - No home addresses, private individuals, local machine paths, credentials, model weights,
   training sets or downloaded rasters (see `.gitignore`).
 - A skill says how a method works in general. A specific case belongs in the user's own project

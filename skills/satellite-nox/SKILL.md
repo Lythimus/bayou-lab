@@ -1,11 +1,11 @@
 ---
 name: satellite-nox
-description: "Satellite NOx emission estimates for a large, isolated point source (a power plant or big industrial stack) from TROPOMI NO2 plumes, compared with what the facility reported. Wraps Empa's ddeq library (cross-sectional flux method, as published by Kuhlmann et al., ACP 2026): reads only the pixels near the source from TROPOMI files on AWS Open Data, ERA5 effective wind (GNFR-A profile), air-mass-factor correction from TROPOMI's model profiles, the local NO2-to-NOx and lifetime correction with a Monte Carlo interval, then joins EPA CAMPD hourly CEMS (and LDEQ ERIC annual totals for Louisiana) summed within 30 km. Reports a satellite-to-reported ratio with an interval and flags neighbour sources, small sources, few overpasses and low wind. Use to ask whether a plant's reported NOx is consistent with what the satellite sees on a seasonal or annual basis. Output is a lead to explain a gap, never an emission rate for enforcement; sources below about 3 kt NOx a year, and sources inside dense industrial clusters, are out of range."
-argument-hint: health | find <lat,lon> --start D --end D | estimate --name N --lat L --lon L --start D --end D [--dates ...] | compare <estimates.json> --orispl N [--eric] | validate reproduce|cems
+description: "Satellite NOx emission estimates for a large, isolated point source (a power plant or big industrial stack) from TROPOMI NO2 plumes, compared with what the facility reported. Wraps Empa's ddeq library (cross-sectional flux method, as published by Kuhlmann et al., ACP 2026): reads only the pixels near the source from TROPOMI files on AWS Open Data, ERA5 effective wind (GNFR-A profile), air-mass-factor correction from TROPOMI's model profiles, the local NO2-to-NOx and lifetime correction with a Monte Carlo interval, then joins EPA CAMPD hourly CEMS (and LDEQ ERIC annual totals for Louisiana) summed within 30 km. Reports a satellite-to-reported ratio with an interval and flags neighbour sources, small sources, few overpasses and low wind. Use to ask whether a plant's reported NOx is consistent with what the satellite sees on a seasonal or annual basis. The comparison failed both of its out-of-sample tests (2026-12-02), so results print UNVALIDATED and are not findings. Output is at most a lead to explain a gap, never an emission rate for enforcement; sources below about 3 kt NOx a year, and sources inside dense industrial clusters, are out of range."
+argument-hint: health | find <lat,lon> --start D --end D | estimate --name N --lat L --lon L --start D --end D [--dates ...] | compare <estimates.json> --orispl N [--eric] | validate reproduce|cems|isolated
 allowed-tools: Bash, Read
 metadata:
   freshness-cadence: "semiannual"
-  freshness-watch: "ddeq releases (pinned 1.1 with numpy<2.4, xarray<2025.11, pandas<3; csf/amf/era5 APIs), TROPOMI NO2 processor versions on s3://meeo-s5p (RPRO 020400, OFFL 0206xx), CDSE AUX_CTMANA access, CDS ERA5 API (cds.climate.copernicus.eu/api), CAMPD apportioned/hourly endpoint"
+  freshness-watch: "ddeq releases (pinned 1.1 with numpy<2.4, xarray<2025.11, pandas<3; csf/amf/era5 APIs), TROPOMI NO2 processor versions on s3://meeo-s5p (RPRO 020400, OFFL 0208xx), CDSE AUX_CTMANA access, CDS ERA5 API (cds.climate.copernicus.eu/api), CAMPD apportioned/hourly endpoint"
 ---
 
 # Satellite NOx vs reported NOx (TROPOMI, ddeq)
@@ -21,9 +21,16 @@ and joining the result to reported emissions.
 
 ## Validation status
 
-Evidence tier (bayou-lab README): **exploratory** until both tests below pass. If they do, it
-becomes **published method** (ddeq CSF as in Kuhlmann et al., ACP 26:4405, 2026,
-doi 10.5194/acp-26-4405-2026).
+Evidence tier (bayou-lab README), after the 2026-12-02 tests:
+- `estimate`: **exploratory**. It reproduces the published estimates (test A, pass).
+- `compare`: **failed**. It did not pass against stack monitors at either plant tested (B, B2).
+  The rule below says the tier stays exploratory in this case; `failed` is the stricter reading,
+  taken from the bayou-lab convention that a failed subcommand is labelled as such.
+
+Both print `UNVALIDATED`. The user decided on 2026-12-02 to ship the skill this way and run no further
+test. A future test needs a new pass rule and new plants, written down before any satellite data for
+them is read; loosening a rule above to get a pass is not one. Had both tests passed, the tier would be **published method** (ddeq CSF as
+in Kuhlmann et al., ACP 26:4405, 2026, doi 10.5194/acp-26-4405-2026).
 
 **Pass rule, declared 2026-12-01 before any run of this skill.**
 
@@ -65,14 +72,111 @@ found", and a fit that ddeq itself rejects on valid inputs count against the est
 - If (A) passes and (B) fails, the tier stays exploratory, with the (B) numbers published here.
 - Any change to these thresholds or selections after a run is labelled post hoc.
 
-**Data budget for the test:** up to 5 GB of network transfer, approved by the user on 2026-12-01 and raised to 6 GB the same day.
-By the end of that day the ledger stood at 1.94 GB, before either test had run:
+**Data budget for the test:** up to 5 GB of network transfer, approved by the user on 2026-12-01 and raised to 6 GB
+the same day, to 7 GB on 2026-12-02 to finish (B), and to 8 GB the same day for (B2).
+The ledger closed at 7.95 GB, 2026-12-02, with no test left to run. Before either test ran, 1.94 GB had
+gone to building the skill:
 - 0.21 GB of build probes.
 - 1.72 GB from one AUX probe that read the whole daily file. It ran before the ranged AUX reader
   and the pre-fetch guard existed.
 - 8 MB measuring the fixed reader.
 
-**Last result:** none yet.
+**Last result:**
+
+(A) Reproduction: **PASS, 2026-12-02** (first run, no errors, 1.84 GB read; ledger 3.91 GB after it).
+
+| | Labadie | Martin Lake |
+|---|---|---|
+| Estimates | 15 of 15 | 15 of 15 |
+| Median skill-to-paper ratio | 1.017 | 1.012 |
+| Range of the 15 ratios | 0.84–1.12 | 0.87–1.12 |
+| Inside the paper's 16th–84th percentile range | 15 of 15 | 15 of 15 |
+
+This shows the pipeline matches the published one. It says nothing yet about agreement with reported
+emissions, which is test (B).
+
+(B) Against CEMS: **FAIL, 2026-12-02** (no errors; ledger 6.17 GB after it). Plant chosen by the
+rule: Ninemile Point, Louisiana (ORISPL 1403, 5.32 kt in 2021).
+
+| Criterion | Result |
+|---|---|
+| At least 10 estimates | 15, from 2021-01-14 to 2021-06-13 (met) |
+| Median satellite-to-CEMS ratio in [0.70, 1.50] | 1.73 (missed) |
+| Bootstrap 16th–84th interval includes 1.0 | 1.40–2.40 (missed) |
+
+Individual ratios run from 0.64 to 46.6. Of 29 usable overpasses, 10 were rejected for a Gaussian
+shift or width over 10 km and 4 for low wind.
+
+Run history: the first run stopped when the computer slept and the second stopped at the 6 GB cap,
+neither with a verdict. Before the rerun and with no (B) estimate seen, retries for dropped
+connections and a skip for orbits whose track cannot reach the plant (9 of 54 screened, none of
+which held it) were added. Neither changes which overpasses qualify.
+
+**Post hoc diagnostics (2026-12-02, after the result; none of these changes the verdict).**
+- *The plant is not isolated.* The rule counted only CAMPD neighbours. ERIC 2021 lists 44 other
+  facilities within 30 km that reported 11,641 tons of NOx (10.6 kt), about twice the plant's own.
+  The largest are at Taft, Norco, Chalmette, Waggaman and St. Charles, 12–28 km away. Traffic and
+  ships are not in ERIC.
+- *The excess is at low output.* With CEMS under 0.2 kg/s (6 overpasses) the median ratio is 6.6
+  and the median excess 0.29 kg/s. With CEMS over 0.4 kg/s (7 overpasses) the median ratio is
+  0.82. Other sources in the plume would do this. So would keeping only overpasses where a plume
+  was found. This data does not separate the two.
+- *Comparison arithmetic checked.* Overpass hours map to the right CAMPD hours, and ERIC's 5,864
+  tons for the plant equals CAMPD's 5.32 kt.
+- *Test (A) estimates against CEMS (15 overpasses each; these plants are in the paper, so this is
+  not out of sample).* Using this skill's hourly CEMS join, the median ratio is 1.05 at Labadie
+  (interval 0.90–1.22). At Martin Lake it is 0.80 against the plant alone and 0.57 (0.51–0.62)
+  against the 30 km sum, which adds 3.7 kt (2.75 kt of it H W Pirkey, 23.6 km away).
+- *The 30 km sum can overcount.* The supplement's reported-emissions file gives Martin Lake alone
+  (8.80 kt, against CAMPD's 8.81). Against it, the paper's estimates have a median ratio of about
+  0.95 over all 115 overpasses, and 0.84 over the 15 in test (A), so those 15 run low. Its
+  hourly series for both plants differs from CAMPD's hours, so it is not a check on the hour-level
+  join. Both plants' annual totals match CAMPD.
+
+**(B2) Isolated plant, against CEMS. Declared 2026-12-02, after (B)'s result and before any (B2)
+satellite data was read.** (B) stays a FAIL whatever (B2) gives. Ninemile Point is not reused.
+- Plant: the CAMPD facility in Louisiana, Texas, Mississippi or Arkansas with the highest 2021 NOx
+  that meets all of these:
+  - at least 3 kt;
+  - all other NEI 2020 facilities (every point source and airport EPA lists, not only CAMPD) 2–30 km
+    away together report no more than 10% of its NOx. Within 2 km counts as the plant itself;
+  - no Census 2020 urban area of 100 km² or more has its centre within 50 km;
+  - it is not in the paper's Table 1.
+- Overpasses, reported side, filters and settings: exactly as in (B).
+- Passes if both hold, with (B)'s thresholds unchanged:
+  1. At least 10 estimates are found.
+  2. The median satellite-to-CEMS ratio lies in [0.70, 1.50], and its bootstrap 16th–84th
+     percentile interval (2,000 resamples) includes 1.0.
+- The thresholds in the plant rule were set after listing candidates and their isolation from
+  inventories, with no satellite data. Any other-source limit of 9% or more picks the same plant (Sam Seymour, Texas, 5.90 kt, 9%).
+- If (B2) passes, `compare` becomes `exploratory` for plants that meet the same isolation rule and
+  stays `UNVALIDATED` for all others. It does not become `published method`, because the rule was
+  written after a failure. If it fails, `compare` stays `failed`.
+- Data: the test budget rises to 8 GB total (approved 2026-12-02). An incomplete run gets no verdict,
+  as above.
+
+**(B2) result: FAIL, 2026-12-02** (no errors; ledger 7.95 GB after it). Sam Seymour, Texas
+(ORISPL 6179, 5.90 kt in 2021).
+
+| Criterion | Result |
+|---|---|
+| At least 10 estimates | 15, from 2021-01-02 to 2021-06-10 (met) |
+| Median satellite-to-CEMS ratio in [0.70, 1.50] | 1.13 (met) |
+| Bootstrap 16th–84th interval includes 1.0 | 1.03–1.29 (missed) |
+
+Individual ratios run from 0.39 to 4.11. Of 23 usable overpasses, 6 were rejected for a Gaussian
+shift or width over 10 km and 2 for low wind.
+
+**Post hoc notes on (B2) (none changes the verdict).**
+- The interval rule was strict. A 16th–84th interval leaves out the true value about a third of the
+  time even for an unbiased method. A method running 9% high, as the paper reports for its best
+  case, would often miss it. The rule was declared before the run, so the result stands, and the
+  same rule must not be loosened to turn it into a pass.
+- The median at the isolated plant (1.13) is close to the paper's +9 ± 20%, and far from Ninemile
+  Point's 1.73. That fits Ninemile's neighbours being part of its excess, but it is two plants.
+- The ratios shift with season: January–February 1.41 (8 overpasses), March–June 0.96 (7), with
+  the last three 0.39–0.57. With a 15-overpass stop, the sample covers less than half the year.
+  Winter-heavy samples may run high; this data cannot separate that from chance.
 
 **Known deviations from the paper (declared before the run):**
 - The paper dropped some estimates after visual inspection. This skill uses only the automatic
@@ -107,8 +211,9 @@ N find --lat 30.726 --lon -91.368 --start 2021-06-01 --end 2021-06-30 --every 3 
 N estimate --name "Big Cajun II" --lat 30.726 --lon -91.368 --start 2021-04-01 --end 2021-09-30 \
   --every 2 --max-mb 4000 --out bc2.json
 N compare bc2.json --states LA,MS --eric
-N validate reproduce --max-mb 6000      # test (A) in Validation status
-N validate cems --max-mb 6000           # test (B)
+N validate reproduce --max-mb 7000      # test (A) in Validation status
+N validate cems --max-mb 7000           # test (B)
+N validate isolated --max-mb 8000       # test (B2)
 ```
 
 ddeq 1.1 declares no upper bounds, and current releases break it. The pins keep the 2025 behaviour
@@ -126,8 +231,8 @@ TLS: ERA5 files come from `object-store.os-api.cci2.ecmwf.int`, whose chain ends
 RSA Root CA 2021. A custom bundle in `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE` that lacks that root
 fails with "unable to get local issuer certificate". certifi has it.
 
-The two `validate` runs share one ledger (`~/.cache/bayou-lab/satellite-nox/validation/ledger.json`)
-capped at the 6 GB the user approved. It also counts the probes spent building the skill, so
+The `validate` runs share one ledger (`~/.cache/bayou-lab/satellite-nox/validation/ledger.json`)
+capped at the 8 GB the user approved. It also counts the probes spent building the skill, so
 `--max-mb` can only lower that cap.
 
 - **Licences.** ERA5 requests are refused with 403 ("required licences not accepted") until
@@ -191,7 +296,11 @@ capped at the 6 GB the user approved. It also counts the probes spent building t
 ## Presenting a result
 
 - Lead with the validation tier. While `VALIDATED` is False, every output carries the
-  `UNVALIDATED` banner and is not a finding.
+  `UNVALIDATED` banner and is not a finding. State that the comparison with stack monitors failed
+  at both plants tested out of sample.
+- Before any Louisiana comparison, run `compare --eric` and say how the plant's NOx compares with
+  the total other ERIC NOx within 30 km. If the others are not small against the plant, do not
+  present a ratio.
 - Give the number of valid overpasses, their months, the median ratio, and its interval. Never give
   a single overpass as a result.
 - Frame it as a question: "on N clear-sky afternoons, the satellite estimate ran X times what

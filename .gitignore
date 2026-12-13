@@ -20,3 +20,6 @@ __pycache__/
 .venv/
 
 .DS_Store
+
+# Session log and any build specs ROADMAP.md links to: same reason.
+roadmap/

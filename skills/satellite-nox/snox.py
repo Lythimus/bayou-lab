@@ -12,16 +12,18 @@ Run with (see SKILL.md):
   snox.py find --lat L --lon L --start D --end D [--every N]          orbits over a point, cloud screen
   snox.py estimate --name N --lat L --lon L (--start D --end D [--every N] | --times T,T,...)
   snox.py compare <estimates.json> [--eric]                            CAMPD (and ERIC) within 30 km
-  snox.py validate reproduce|cems                                      the pre-declared tests in SKILL.md
+  snox.py validate reproduce|cems|isolated                             the pre-declared tests in SKILL.md
 
 Every network-reading command takes --max-mb (default 50). A run that would exceed it stops with
 exit 4 before reading; pass a larger --max-mb only after the user agreed to that size.
-Exit codes: 2 usage, 3 no data, 4 gate refused, 5 source down, 6 credentials missing, 1 test failed.
+Exit codes: 1 test failed, 2 usage, 3 no data, 4 gate refused, 5 source down or test INCOMPLETE,
+6 credentials or licence missing.
 Cache: ~/.cache/bayou-lab/satellite-nox/.
 """
 import argparse
 import datetime as dt
 import functools
+import http.client
 import json
 import math
 import netrc
@@ -83,6 +85,10 @@ class SourceDown(Exception):
     pass
 
 
+class Transient(SourceDown):
+    """A dropped connection or timeout: worth another try, unlike an HTTP refusal."""
+
+
 class NoCreds(Exception):
     pass
 
@@ -104,9 +110,10 @@ def cpath(*parts):
 
 # ---------------------------------------------------------------- byte budget
 
-# The user approved 5 GB in total for both validation tests (2026-12-01), raised the same day to
-# 6 GB, not per command, so the tests share a ledger that also holds the build probes.
-TEST_BUDGET_MB = 6000
+# The user approved 5 GB in total for both validation tests (2026-12-01), raised to 6 GB the same
+# day and 7 then 8 GB the next, not per command, so the tests share a ledger that also holds the
+# build probes.
+TEST_BUDGET_MB = 8000
 LEDGER = os.path.join(CACHE, "validation", "ledger.json")
 
 
@@ -144,21 +151,24 @@ class Budget:
 
 def http_get(url, headers=None, timeout=120):
     req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read()
-    except urllib.error.HTTPError as e:
-        raise SourceDown("%s -> HTTP %s" % (url.split("?")[0], e.code))
-    except urllib.error.URLError as e:
-        raise SourceDown("%s -> %s" % (url.split("?")[0], e.reason))
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            raise SourceDown("%s -> HTTP %s" % (url.split("?")[0], e.code))
+        except (OSError, http.client.HTTPException) as e:
+            if attempt == 2:
+                raise SourceDown("%s -> %s: %s" % (url.split("?")[0], type(e).__name__, e))
+            time.sleep(5 * 2 ** attempt)
 
 
 # ---------------------------------------------------------------- TROPOMI on AWS
 
 def processor_for(day, want=None):
     """RPRO (v2.4 reprocessing) where it exists, else OFFL. Comparisons never mix versions.
-    The cutoff date is an estimate of where RPRO 020400 ends on the bucket and needs checking
-    against the listing before any run after mid-2022."""
+    The bucket's RPRO 020400 ends on 2022-07-25 (listing checked 2026-12-02). OFFL carries on as
+    020400, then 0205xx, 0206xx and 0208xx, so later years mix versions."""
     if want:
         return want
     return "RPRO" if day < dt.date(2022, 7, 26) else "OFFL"
@@ -177,7 +187,8 @@ def list_orbits(day, processor):
         body = http_get(AWS + "/?" + urllib.parse.urlencode(q)).decode()
         for k, s in re.findall(r"<Key>([^<]+\.nc)</Key>.*?<Size>(\d+)</Size>", body, re.S):
             m = re.search(r"NO2____(\d{8}T\d{6})_(\d{8}T\d{6})_(\d{5})_(\d{2})_(\d{6})_", k)
-            if m:
+            # The first months of RPRO also hold an older 010202 copy of each orbit.
+            if m and (processor != "RPRO" or m.group(5) == "020400"):
                 out.append({"key": k, "size": int(s), "start": m.group(1), "end": m.group(2),
                             "orbit": int(m.group(3)), "version": m.group(5)})
         t = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", body)
@@ -197,7 +208,34 @@ def candidate_orbits(day, lon, processor):
     """Orbits whose time span overlaps the expected local early-afternoon overpass."""
     pred = dt.datetime.combine(day, dt.time(0)) + dt.timedelta(hours=13.5 - lon / 15.0)
     lo, hi = pred - dt.timedelta(hours=1.7), pred + dt.timedelta(hours=1.7)
-    return [o for o in list_orbits(day, processor) if ts(o["start"]) < hi and ts(o["end"]) > lo]
+    return [o for o in list_orbits(day, processor)
+            if ts(o["start"]) < hi and ts(o["end"]) > lo and _swath_can_reach(o, lon)]
+
+
+def _swath_can_reach(orbit, lon):
+    """False when the orbit's ground track runs too far east or west for the swath to hold `lon`,
+    so an orbit that cannot contain the source costs no screening read. The local solar hour at
+    orbit start fixes the track. In the 54 orbits screened for the 2021 tests (30-39 N), every one
+    whose swath held the source started between 11.06 and 12.99 h. The limits leave about 0.3 h
+    (4 degrees) of margin on each side, and screening still decides every orbit that passes."""
+    t = ts(orbit["start"])
+    h = (t.hour + t.minute / 60 + t.second / 3600 + lon / 15.0) % 24
+    return 10.8 <= h <= 13.4
+
+
+def _retry(fn, what, tries=3):
+    """Run a network read again after a dropped connection (the machine slept, a server hung up).
+    Each try reopens the file, so an expired CDSE token is replaced. A read that keeps failing is
+    SourceDown: exit 1 is kept for a test that ran and failed."""
+    import aiohttp
+    for attempt in range(tries):
+        try:
+            return fn()
+        except (OSError, aiohttp.ClientError, Transient) as e:
+            if attempt == tries - 1:
+                raise SourceDown("%s failed %d times: %s: %s" % (what, tries, type(e).__name__, e))
+            log("  %s: %s: %s; retrying" % (what, type(e).__name__, e))
+            time.sleep(20 * 2 ** attempt)
 
 
 def open_remote(url, headers=None, budget=None, block_size=2 ** 16):
@@ -246,7 +284,7 @@ def subset_orbit(orbit, src, budget, screen_only=False, min_valid=None):
             return (out if os.path.exists(out) else None), info
 
     budget.precheck(budget.used / 1e6 + MB_SCREEN, "screening orbit %d" % orbit["orbit"])
-    f = open_remote(AWS + "/" + orbit["key"], budget=budget)
+    f, counted = open_remote(AWS + "/" + orbit["key"], budget=budget), 0
     try:
         h = h5py.File(f, "r")
         lat = h["PRODUCT/latitude"][0]
@@ -277,6 +315,7 @@ def subset_orbit(orbit, src, budget, screen_only=False, min_valid=None):
                 info["usable"] = True
         screened = f.cache.total_requested_bytes
         budget.add(screened, "screen")
+        counted = screened
         if not info["usable"] or screen_only:
             json.dump(info, open(scr, "w"))
             return None, info
@@ -314,10 +353,13 @@ def subset_orbit(orbit, src, budget, screen_only=False, min_valid=None):
             mode = "a"
             ds.close()
         budget.add(f.cache.total_requested_bytes - screened, "orbit read")
+        counted = f.cache.total_requested_bytes
         os.replace(tmp, out)
         json.dump(info, open(scr, "w"))
         return out, info
     finally:
+        if f.cache.total_requested_bytes > counted:  # a read that failed still used the network
+            budget.add(f.cache.total_requested_bytes - counted, "orbit read (failed)")
         f.close()
 
 
@@ -516,7 +558,7 @@ def _cdse_ranges(fs, url, starts, length, fetched, tries=6):
         if not failed:
             return blobs
         if not all("429" in str(e) for _, e in failed):
-            raise SourceDown("AUX_CTMANA ranged read failed: %s" % failed[0][1])
+            raise Transient("AUX_CTMANA ranged read failed: %r" % failed[0][1])
         todo = [i for i, _ in failed]
         time.sleep(2 ** attempt)
     raise SourceDown("CDSE kept answering 429 (too many requests) for AUX_CTMANA; try later")
@@ -717,7 +759,7 @@ def run_overpass(l2_path, day, src, budget, seed):
     common = dict(xmin=1e3, f_model=1.32, decay_time=4.0 * 60 ** 2, crs=CRS, background="linear")
     emissions = ddeq.csf.estimate_emissions(data, winds, SOURCE, "NO2", variable="NO2_mass", **common)
 
-    aux_dir = aux_subset(day, src, budget, t)
+    aux_dir = _retry(lambda: aux_subset(day, src, budget, t), "reading AUX_CTMANA %s" % day)
     ddeq.amf.read_aux_on_swath = functools.partial(_orig_read_aux, path=aux_dir)
     try:
         data = ddeq.amf.correct_amf_from_csf_method(data, emissions, source_name=NAME)
@@ -847,7 +889,8 @@ def screen_days(src, start, end, every, budget, processor=None):
     for d in days(start, end, every):
         proc = processor_for(d, processor)
         for o in candidate_orbits(d, src["lon"], proc):
-            path, info = subset_orbit(o, src, budget, screen_only=True)
+            path, info = _retry(lambda: subset_orbit(o, src, budget, screen_only=True),
+                                "screening orbit %d" % o["orbit"])
             info["date"] = d.isoformat()
             out.append(info)
             if info.get("usable"):
@@ -886,7 +929,8 @@ def estimate(src, overpasses, budget, seed=1, min_valid=None):
     rows = []
     for i, (d, o) in enumerate(overpasses):
         log("[%d/%d] %s orbit %d" % (i + 1, len(overpasses), d, o["orbit"]))
-        path, info = subset_orbit(o, src, budget, min_valid=min_valid)
+        path, info = _retry(lambda: subset_orbit(o, src, budget, min_valid=min_valid),
+                            "reading orbit %d" % o["orbit"])
         row = {"date": d.isoformat(), "orbit": o["orbit"], "version": o["version"], "screen": info}
         if path is None:
             row["reason"] = info.get("reason", "unusable")
@@ -933,8 +977,9 @@ def summarize(rows):
 
 def banner():
     if not VALIDATED:
-        print("UNVALIDATED: the reproduction test in SKILL.md has not passed. Nothing below is a "
-              "finding.", file=sys.stderr)
+        print("UNVALIDATED: estimates reproduce the published ones (test A), but the comparison with "
+              "stack monitors failed (tests B and B2, 2026-12-02; see SKILL.md). Nothing below is a finding.",
+              file=sys.stderr)
 
 
 def cmd_estimate(a):
@@ -1184,6 +1229,79 @@ def paper_overpasses(data_dir, plant, k=15):
              "p50": float(p50[i]), "p84": float(p84[i])} for i in pick], int(ok.size)
 
 
+NEI_ZIP = "https://gaftp.epa.gov/air/nei/2020/data_summaries/Facility%20Level%20by%20Pollutant.zip"
+UA_ZIP = ("https://www2.census.gov/geo/docs/maps-data/data/gazetteer/2020_Gazetteer/"
+          "2020_Gaz_ua_national.zip")
+# US plants in the paper's Table 1, which an out-of-sample test may not use.
+PAPER_US = ["labadie", "new madrid", "hunter", "miami fort", "alcoa", "james h miller", "intermountain",
+            "colstrip", "milton r young", "martin lake", "thomas hill", "gavin"]
+
+
+def _cached_download(url, name, budget, est_mb):
+    p = cpath("nei", name)
+    if not os.path.exists(p):
+        budget.precheck(budget.used / 1e6 + est_mb, name)
+        body = http_get(url, timeout=600)
+        budget.add(len(body), name)
+        open(p + ".part", "wb").write(body)
+        os.replace(p + ".part", p)
+    return p
+
+
+def nei_nox(budget):
+    """NEI 2020 NOx by facility: [name, lat, lon, kt], every point source and airport."""
+    import csv
+    import io
+    js = cpath("nei", "nox2020.json")
+    if os.path.exists(js):
+        return json.load(open(js))
+    z = zipfile.ZipFile(_cached_download(NEI_ZIP, "nei2020_facility.zip", budget, 27))
+    member = next(n for n in z.namelist() if n.endswith(".csv"))
+    fac = {}
+    for r in csv.DictReader(io.TextIOWrapper(z.open(member), encoding="utf-8", errors="replace")):
+        if r["pollutant desc"] != "Nitrogen Oxides" or not r["site latitude"]:
+            continue
+        tons = float(r["total emissions"]) * {"TON": 1.0, "LB": 1 / 2000.0}[r["emissions uom"]]
+        f = fac.setdefault(r["eis facility id"],
+                           [r["site name"], float(r["site latitude"]), float(r["site longitude"]), 0.0])
+        f[3] += tons * KG_PER_SHORT_TON / 1e6
+    out = list(fac.values())
+    json.dump(out, open(js, "w"))
+    return out
+
+
+def urban_areas(budget):
+    """Census 2020 urban areas of 100 km2 or more: [name, lat, lon, km2]."""
+    z = zipfile.ZipFile(_cached_download(UA_ZIP, "ua2020.zip", budget, 1))
+    rows = [[c.strip() for c in ln.split("\t")]
+            for ln in z.read(z.namelist()[0]).decode("utf-8").splitlines() if ln.strip()]
+    head, out = rows[0], []
+    for c in rows[1:]:
+        d = dict(zip(head, c))
+        if float(d["ALAND"]) >= 100e6:
+            out.append([d["NAME"], float(d["INTPTLAT"]), float(d["INTPTLONG"]), float(d["ALAND"]) / 1e6])
+    return out
+
+
+def pick_isolated(budget, states):
+    """Test (B2)'s plant rule, as declared in SKILL.md."""
+    nei, ua = nei_nox(budget), urban_areas(budget)
+    facs, annual = campd_facilities(2021, states), campd_annual_nox(2021, states)
+    for f in sorted(facs.values(), key=lambda f: -annual.get(f["orispl"], 0)):
+        kt = annual.get(f["orispl"], 0)
+        if kt < SIZE_FLOOR_KT:
+            return None
+        if f["state"] not in states or any(n in f["name"].lower() for n in PAPER_US):
+            continue
+        others = sum(x[3] for x in nei if 2 < km_between(f["lat"], f["lon"], x[1], x[2]) <= 30)
+        near = [u[0] for u in ua if km_between(f["lat"], f["lon"], u[1], u[2]) <= 50]
+        log("  %s (%s) %.2f kt; other NEI NOx within 30 km %.2f kt (%.0f%%); large urban areas within "
+            "50 km: %s" % (f["name"], f["state"], kt, others, 100 * others / kt, "; ".join(near) or "none"))
+        if others <= 0.10 * kt and not near:
+            return f
+    return None
+
+
 def cmd_validate(a):
     budget = Budget(a.max_mb, ledger=LEDGER)
     if a.which == "reproduce":
@@ -1238,28 +1356,30 @@ def cmd_validate(a):
             return 5
         return 0 if all_pass else 1
 
-    # validate cems: plant chosen by the rule written in SKILL.md before the run.
+    # validate cems and isolated: plants chosen by the rules written in SKILL.md before each run.
     year = 2021
     states = ["LA", "TX", "MS", "AR"]
     facs = campd_facilities(year, states)
     annual = campd_annual_nox(year, states)
-
-    def isolated(f):
-        for g in facs.values():
-            if g["orispl"] != f["orispl"] and annual.get(g["orispl"], 0) > 0.5 and \
-                    km_between(f["lat"], f["lon"], g["lat"], g["lon"]) <= 30:
-                return False
-        return True
-
-    table1_tx = {"Martin Lake"}
     pick = None
-    for st in ("LA", "TX"):
-        cands = sorted((f for f in facs.values() if f["state"] == st and isolated(f)
-                        and not any(n.lower() in f["name"].lower() for n in table1_tx)),
-                       key=lambda f: -annual.get(f["orispl"], 0))
-        if cands and (st == "TX" or annual.get(cands[0]["orispl"], 0) >= SIZE_FLOOR_KT):
-            pick = cands[0]
-            break
+    if a.which == "isolated":
+        pick = pick_isolated(budget, states)
+    else:
+        def isolated(f):
+            for g in facs.values():
+                if g["orispl"] != f["orispl"] and annual.get(g["orispl"], 0) > 0.5 and \
+                        km_between(f["lat"], f["lon"], g["lat"], g["lon"]) <= 30:
+                    return False
+            return True
+
+        table1_tx = {"Martin Lake"}
+        for st in ("LA", "TX"):
+            cands = sorted((f for f in facs.values() if f["state"] == st and isolated(f)
+                            and not any(n.lower() in f["name"].lower() for n in table1_tx)),
+                           key=lambda f: -annual.get(f["orispl"], 0))
+            if cands and (st == "TX" or annual.get(cands[0]["orispl"], 0) >= SIZE_FLOOR_KT):
+                pick = cands[0]
+                break
     if pick is None:
         die("no facility meets the selection rule", 3)
     log("selected %s (ORISPL %s, %s), 2021 NOx %.2f kt" % (pick["name"], pick["orispl"], pick["state"],
@@ -1287,7 +1407,7 @@ def cmd_validate(a):
               "c1_at_least_10": c1, "c2_ratio_and_interval": c2,
               "RESULT": "INCOMPLETE" if errs else ("PASS" if c1 and c2 else "FAIL"),
               "mb_read": round(budget.used / 1e6, 1), "date": dt.date.today().isoformat(), "rows": rows}
-    p = cpath("validation", "cems_%s.json" % report["date"])
+    p = cpath("validation", "%s_%s.json" % (a.which, report["date"]))
     json.dump(report, open(p, "w"), indent=1, default=str)
     print(json.dumps({k: v for k, v in report.items() if k != "rows"}, indent=1, default=str))
     log("saved %s" % p)
@@ -1335,7 +1455,7 @@ def main():
     p.add_argument("--eric", action="store_true")
     p = sub.add_parser("validate")
     common(p)
-    p.add_argument("which", choices=["reproduce", "cems"])
+    p.add_argument("which", choices=["reproduce", "cems", "isolated"])
     a = ap.parse_args()
     if a.cmd == "estimate" and not a.times and not (a.start and a.end):
         die("estimate needs --times or --start and --end")
