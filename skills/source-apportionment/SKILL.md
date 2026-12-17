@@ -476,7 +476,9 @@ on one side of the fenceline, set against wind for the same periods, points a di
 - **A factor is not a facility.** It is a group of species that rise and fall together at one
   receptor. Several plants with similar emissions merge into one factor; one plant can split
   across two. Tying a factor to a place takes wind direction against its contribution time
-  series and a unique tracer. Neither is done here: the wind-sector work is roadmap row 4.
+  series and a unique tracer. Neither is done here. For the wind side, `bayou-lab:monitor-wind`
+  gives each sample its wind sector (`sectors`) and computes CPF over a factor's contributions
+  (`cpf --series`). Both are experimental and untested, so read their output as a lead.
 - **Not violation evidence.** Inputs are reference and regulatory data, so CAMRA's limits on
   non-reference sensors do not bite. Under La. R.S. 30:2383.10, though, monitoring data cannot
   by itself show that a stationary source is in violation, and a statistical factor shows less
