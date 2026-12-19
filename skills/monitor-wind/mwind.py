@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -25,6 +26,11 @@ import mwind_core as core
 KT_MS = 0.514444
 MPH_MS = 0.44704
 CACHE = os.path.expanduser("~/.cache/bayou-lab/monitor-wind")
+
+# IEM answers HTTP 429 to a client that sends uncached requests back to back, which a sheet of
+# complaints at different stations does. Spacing them out keeps a long run under the limit.
+IEM_PAUSE_S = float(os.environ.get("MWIND_IEM_PAUSE_S", "10"))
+_last_iem = [0.0]
 R_CACHE = os.path.expanduser("~/.cache/bayou-lab/R")
 IEM_ASOS = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 IEM_NET = "https://mesonet.agron.iastate.edu/geojson/network.php"
@@ -231,7 +237,13 @@ def fetch_asos(station: str, start_utc: pd.Timestamp, end_utc: pd.Timestamp) -> 
                   ("tz", "Etc/UTC"), ("format", "onlycomma"), ("latlon", "no"),
                   ("missing", "M"), ("trace", "T"), ("direct", "no"),
                   ("report_type", "3"), ("report_type", "4")]
-        body = _get(IEM_ASOS, params=params, timeout=600)
+        wait = _last_iem[0] + IEM_PAUSE_S - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            body = _get(IEM_ASOS, params=params, timeout=600)
+        finally:
+            _last_iem[0] = time.monotonic()
         with open(cpath + ".part", "wb") as fh:
             fh.write(body)
         os.replace(cpath + ".part", cpath)

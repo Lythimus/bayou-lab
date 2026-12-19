@@ -806,3 +806,18 @@ def test_join_plain_dst_ambiguous_time_exits_2(tmp_path, capsys):
                      "--out", str(tmp_path / "j.csv")])
     assert rc == 2
     assert "Etc/GMT+6" in capsys.readouterr().err
+
+
+def test_fetch_asos_spaces_uncached_requests(monkeypatch, tmp_path):
+    body = b"station,valid,drct,sknt\nMSY,2024-01-01 00:00,180,5\n"
+    sleeps = []
+    monkeypatch.setattr(mwind, "CACHE", str(tmp_path))
+    monkeypatch.setattr(mwind, "IEM_PAUSE_S", 10.0)
+    monkeypatch.setattr(mwind, "_last_iem", [0.0])
+    monkeypatch.setattr(mwind, "_get", lambda *a, **k: body)
+    monkeypatch.setattr(mwind.time, "sleep", sleeps.append)
+    t = pd.Timestamp("2024-01-01 00:00", tz="UTC")
+    mwind.fetch_asos("MSY", t, t)
+    mwind.fetch_asos("CWF", t, t)   # second uncached request waits out the pause
+    mwind.fetch_asos("CWF", t, t)   # cached: no request, no wait
+    assert len(sleeps) == 1 and 0 < sleeps[0] <= 10.0
