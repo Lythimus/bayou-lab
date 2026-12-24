@@ -1,6 +1,6 @@
 ---
 name: lf-acoustic-baselines
-description: Public low-frequency acoustic and seismic baselines near a point — EarthScope (IRIS) infrasound microbarometers (BDF), barometers and vertical seismometers with epochs, sample rates and instrument changes; hourly MUSTANG seismic PSDs; response-corrected Welch PSDs computed from archived miniSEED; season-matched before/after spectral comparisons that list new narrowband peaks; infrasound-to-seismic coherence at co-located stations; and USGS ComCat events (earthquakes, explosions, quarry blasts) to rule out non-industrial transients. Use for a historical low-frequency noise baseline before and after a plant expansion, to check whether a tonal near a refinery was present in archived records, or to prepare reference spectra for fenceline infrasound recordings. Retrieval and spectra only; it does not attribute sources.
+description: "Use for a historical low-frequency noise or infrasound baseline near a plant: public infrasound and seismic stations, spectra before and after an expansion, and earthquake or blast events to rule out. No source attribution."
 argument-hint: stations <lat> <lon> | psd <NET.STA.LOC.CHA> --start D [--end D --days N --hours 00-04] | compare <NSLC> --before A..B --after C..D | coherence <NET.STA> --start D | events <lat> <lon> --start D --end D
 allowed-tools: Bash, Read
 metadata:

@@ -36,6 +36,13 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+# Stored keys come from scripts/bayou_creds.py: environment, then the OS keyring, then the file.
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+try:
+    import bayou_creds
+except ImportError:  # a copy of this skill folder alone carries no stored keys
+    bayou_creds = None
+
 # Flipped to True only by a recorded PASS of `validate reproduce` (SKILL.md, Validation status).
 VALIDATED = False
 
@@ -365,24 +372,12 @@ def subset_orbit(orbit, src, budget, screen_only=False, min_valid=None):
 
 # ---------------------------------------------------------------- credentials
 
-CREDENTIALS = os.environ.get("BAYOU_CREDENTIALS", os.path.expanduser("~/.claude/bayou-credentials.md"))
-
-
 def cred(*names):
-    """First of `names` set in the environment or as a `NAME: value` line in the bayou credentials
-    file (the convention bayou's skills share). Values are never printed."""
-    for n in names:
-        if os.environ.get(n):
-            return os.environ[n]
-    try:
-        text = open(CREDENTIALS, encoding="utf-8").read()
-    except FileNotFoundError:
-        return None
-    for n in names:
-        m = re.search(r"^%s:[ \t]*(\S+)[ \t]*$" % re.escape(n), text, re.M)
-        if m and not m.group(1).startswith("<"):
-            return m.group(1)
-    return None
+    """First of `names` set in the environment, the OS keyring or the bayou credentials file (see
+    scripts/bayou_creds.py). Values are never printed."""
+    if bayou_creds is None:
+        return next((os.environ[n] for n in names if os.environ.get(n)), None)
+    return bayou_creds.get(*names)
 
 
 def cdse_creds():

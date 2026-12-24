@@ -24,6 +24,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Stored keys come from scripts/bayou_creds.py: environment, then the OS keyring, then the file.
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+try:
+    import bayou_creds
+except ImportError:  # a copy of this skill folder alone carries no stored keys
+    bayou_creds = None
+
 UA = {"User-Agent": "bayou-lab-no2-exposure/1 (+research)"}
 REQUIRED_ATTRS = ("tier", "pass_rule_date", "config")
 TIGER = "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb"
@@ -32,7 +39,6 @@ TIGER_TRACTS = f"{TIGER}/Tracts_Blocks/MapServer/0/query"
 TIGER_BLOCKS = f"{TIGER}/Tracts_Blocks/MapServer/2/query"      # 2020 Census blocks, POP100
 CENSUS_API = "https://api.census.gov/data"
 DATA_CENSUS = "https://data.census.gov/api/access/data/table"
-CREDENTIALS = Path.home() / ".claude" / "bayou-credentials.md"
 STATE_FIPS = {"AL": "01", "AR": "05", "LA": "22", "MS": "28", "OK": "40", "TX": "48"}
 ACS_TABLES = ("B03002", "C17002", "B01001")
 RACE = {"white_nh": "B03002_003E", "black_nh": "B03002_004E", "asian_nh": "B03002_006E",
@@ -205,19 +211,14 @@ def census_blocks(state, parish, cache):
     return df
 
 
-def census_key(path=CREDENTIALS):
-    """CENSUS_API_KEY from the environment, else a 'CENSUS_API_KEY: value' line in bayou's
-    credentials file. None means the keyless data.census.gov endpoint is used."""
+def census_key(path=None):
+    """CENSUS_API_KEY from the environment, the OS keyring or the bayou credentials file; path reads
+    that one file instead (tests). None means the keyless endpoint is used."""
     if os.environ.get("CENSUS_API_KEY", "").strip():
         return os.environ["CENSUS_API_KEY"].strip()
-    try:
-        for line in Path(path).read_text().splitlines():
-            m = re.match(r"\s*[-*]?\s*CENSUS_API_KEY\s*:\s*`?([0-9A-Za-z]{20,})`?\s*$", line)
-            if m:
-                return m.group(1)
-    except OSError:
-        pass
-    return None
+    if bayou_creds is None:
+        return None
+    return bayou_creds.file_values(path).get("CENSUS_API_KEY") if path else bayou_creds.get("CENSUS_API_KEY")
 
 
 def acs_table(table, year, state, county, key):

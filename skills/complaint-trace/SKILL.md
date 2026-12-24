@@ -1,6 +1,6 @@
 ---
 name: complaint-trace
-description: "Trace an air complaint back to candidate sources: the wind cone behind a complaint (apex at the complainant's place and hour) and the ERIC release points inside it, plus a HYSPLIT backward ensemble where the cone cannot answer. Outputs are leads, not violation evidence. This file currently holds only the Validation status section; the full skill text follows."
+description: "Use to trace an air complaint back to candidate sources: the wind cone behind the complainant's place and hour, ERIC release points inside it, and a HYSPLIT backward ensemble. Leads, not violation evidence."
 allowed-tools: Bash, Read
 metadata:
   freshness-cadence: "annual"

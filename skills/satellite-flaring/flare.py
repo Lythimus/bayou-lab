@@ -20,10 +20,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+# Stored keys come from scripts/bayou_creds.py: environment, then the OS keyring, then the file.
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+try:
+    import bayou_creds
+except ImportError:  # a copy of this skill folder alone carries no stored keys
+    bayou_creds = None
+
 import numpy as np
 
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bayou-lab" / "satellite-flaring"
-CREDS = Path.home() / ".claude" / "bayou-credentials.md"
 TOKEN_URL = "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
 PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process"
 
@@ -78,13 +84,10 @@ class SourceError(Exception):
 # ---------------------------------------------------------------- credentials and HTTP
 
 def read_creds():
-    vals = {}
-    if CREDS.exists():
-        for line in CREDS.read_text().splitlines():
-            m = re.match(r"\s*([A-Z0-9_]+)\s*:\s*(\S+)\s*$", line)
-            if m:
-                vals[m.group(1)] = m.group(2)
-    return vals
+    if bayou_creds is None:
+        return {}
+    names = ("CDSE_CLIENT_ID", "CDSE_CLIENT_SECRET")
+    return {n: v for n in names for v in [bayou_creds.get(n)] if v}
 
 
 class SH:
@@ -92,7 +95,7 @@ class SH:
         c = read_creds()
         self.cid, self.secret = c.get("CDSE_CLIENT_ID"), c.get("CDSE_CLIENT_SECRET")
         if not (self.cid and self.secret):
-            raise SourceError("CDSE_CLIENT_ID / CDSE_CLIENT_SECRET missing from ~/.claude/bayou-credentials.md")
+            raise SourceError("CDSE_CLIENT_ID / CDSE_CLIENT_SECRET not set (environment, keyring or ~/.claude/bayou-credentials.md)")
         self.tok, self.tok_t = None, 0.0
         self.ledger = ledger
         self.pu = 0.0

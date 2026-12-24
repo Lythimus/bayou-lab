@@ -1,6 +1,6 @@
 ---
 name: hecras-fill-scenario
-description: Test how raising land (fill, a building pad, a development, a levee-like footprint) in an existing HEC-RAS 2D model changes flooding on the surrounding area, by running matched with-fill and without-fill cases headlessly and comparing them. Use this whenever someone with a HEC-RAS model asks what happens if a parcel is filled or developed, whether development would push water onto neighbors, to add a terrain modification or raise ground to an elevation, or to compare flood results before and after fill, even if they do not say "HEC-RAS terrain". Requires Windows, or a virtual machine running Windows.
+description: "Use when someone with a HEC-RAS 2D model asks what filling or developing a parcel does to flooding nearby: runs with-fill and without-fill cases and compares them. Needs Windows or a Windows VM."
 compatibility: Requires Windows or a VM running Windows (HEC-RAS does the terrain build, simulation and map export), an installed HEC-RAS, uv with Python 3.11 (pins in requirements.txt), and the user's own HEC-RAS 2D project files.
 argument-hint: config.json inspect | control | fill  (build_case.py); run_case.py, compare.py, diagnose.py, export_maps.py take the same config
 allowed-tools: Bash, Read

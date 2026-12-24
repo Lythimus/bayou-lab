@@ -23,9 +23,13 @@ flood-model scenario is a screening estimate, not a drainage study.
   weather skills for the "reported" side of a comparison.
 - [`uv`](https://docs.astral.sh/uv/). Scientific dependencies (obspy, numpy, scipy, and later
   xarray, earthaccess) are pinned per call with `uv run --with` and never installed globally.
-- Compute: a laptop for everything shipped so far. Planned skills stay within one GPU for hours.
+- Compute: a laptop for everything shipped so far, except `satellite-sharpen`'s optional larger model,
+  which needs a CUDA machine. Planned skills stay within one GPU for hours.
 - `satellite-nox` only: free personal accounts at the ECMWF Climate Data Store (ERA5) and the
   Copernicus Data Space Ecosystem (TROPOMI model profiles); a CAMPD API key is recommended.
+- Keys and accounts are stored the way bayou stores them: in the OS keyring or in
+  `~/.claude/bayou-credentials.md`. bayou's `bayou-credentials.example.md` lists each name and how
+  to set it up.
 - `hecras-fill-scenario` only: Windows (or a Windows VM), an installed HEC-RAS with its terms
   accepted by you, and your own HEC-RAS 2D project files. The skill holds a method, not a model.
 
@@ -51,8 +55,8 @@ Each SKILL.md opens with a **Validation status** section that gives each subcomm
 | `failed` | Failed its pre-declared test. Prints `UNVALIDATED`; nothing it gives is reported as a finding. |
 
 Pass rules are written before a test runs, and changes made after seeing a result are labeled post
-hoc. `lf-source-locate` publishes two failed validations in full, `satellite-nox` two more, and `satellite-flaring` one. That is
-the standard here.
+hoc. `lf-source-locate` publishes two failed validations in full, `satellite-nox` two more,
+`satellite-flaring` one, and `satellite-sharpen` one that both its models failed. That is the standard here.
 
 ## Skills
 
@@ -66,6 +70,7 @@ the standard here.
 | `monitor-wind` | A monitor's hourly record against the wind, with openair's statistics ported to Python: wind, pollution and percentile roses, polar frequency, CPF by 30° sector with a circular-shift permutation test, the smoothed polar surface and CBPF, and each candidate source's bearing relative to the peak sector; wind from the site's AQS record or the nearest ASOS station (IEM), joined on UTC hours, with a distance gate; experimental per-sample wind sectors and CPF over sample series for `source-apportionment` (roses and polar frequency reproduce openair 3.2.0 under openair's own calm, boundary and denominator rules, which the defaults do not use, and the polar surface reproduces openair's, test A; CPF's Louisiana SO₂ ground-truth test B: INCOMPLETE, too few source-oriented monitors with usable wind, so CPF and the roses are exploratory) |
 | `complaint-trace` | Traces an air complaint back to candidate sources: the wind cone behind it (apex at the complainant's place and hour, half-width 30°, 2-hour travel distance) and the ERIC release points inside it, plus a HYSPLIT backward ensemble (NAM12) where the cone cannot answer because the wind is calm, shifting or too far away; also builds the LDEQ EDMS complaint test set. Both validation tests closed INCOMPLETE (frozen sheet held 7 qualifying complaints of the 30 asked for; the cone scored 5 and the HYSPLIT ensemble 2), so `cone` and `hysplit` are exploratory and outputs are leads, not violation evidence |
 | `satellite-flaring` | Daytime gas-flare detection at a facility from Sentinel-2 L1C with the DAFI v2 rule (NHI_SWNIR and the extreme-pixel test on top-of-atmosphere radiance), occurrence frequency over years of overpasses and 25 m site grouping, read as small windows through Copernicus Data Space's Sentinel Hub (free account); lists DAFI's published catalogue sites near a point and lines detections up against reported flaring events from bayou (MSI only; failed its first recall test against DAFI's catalogue, then passed a second, truncation-aware test, but that rule was written after the failure, so it counts as exploratory rather than tested; so is the comparison with reported events) |
+| `satellite-sharpen` | Before and after panels of a place from Sentinel-2, the real 10 m pixels beside a 2.5 m version drawn by the SEN2SR neural network, with "SHARPENED: model output, not a photograph" in every sharpened picture (exploratory: detail seen only in the sharpened picture may be invented, so it is a reason to check an aerial photo and never a finding; the list of new narrow lines, `narrow`, failed its pre-declared test with both models, where neither found more real lines than plain interpolation, so it prints `UNVALIDATED` and writes nothing) |
 | `surface-no2` | Daily-maximum surface NO₂ on a 0.01° grid for the Texas–Louisiana Gulf South, rebuilding Murray et al. (ACS ES&T Air 2026) from the article: TEMPO V04 hourly columns made into daily and neighbourhood statistics, gridMET, GEOS-CF, AlphaEarth embeddings and land, road and population layers, fit to AQS daily maxima with LightGBM under location-grouped CV; adds a no-satellite baseline, cloud screening, near-road monitors held out, and 90% intervals checked on held-out monitors (pass rule passed 2026-12-10: CV RMSE 6.76 ppb paper configuration, 5.99 shipped against 6.22 without TEMPO; near-road and intervals not validated); `predict` writes a daily grid for a parish or box after a feature-parity check at a training monitor |
 | `no2-exposure` | Who lives where modeled NO₂ is highest, from a `surface-no2` grid: population-weighted NO₂ per 2020 Census block group and tract with ACS race, ethnicity, poverty and age and CDC SVI, each group's mean, each block group's worst days; rings 0–1 and 1–3 miles around facilities over 100 tons/yr NOx against the rest of the parish; monitor-siting ranks by POD and QR pivoting with the daily field exported for mrDMDcc (inherits the grid's tier; siting pass rule declared 2026-12-10, not yet run) |
 | `hecras-fill-scenario` | Whether raising a parcel (fill, a building pad, a development) pushes floodwater onto its neighbors: builds matched control and fill copies of an existing HEC-RAS 2D model, runs both headlessly, refuses to report unless both runs and the fill pass quality gates, and compares peak water level cell by cell by distance and direction (Windows and HEC-RAS required; exploratory) |

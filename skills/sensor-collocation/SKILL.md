@@ -1,6 +1,6 @@
 ---
 name: sensor-collocation
-description: "Collocation audit for low-cost air sensors (PurpleAir and similar) against an FRM/FEM reference monitor, using EPA's sensortoolkit 1.1.0 (Kumar et al., Sensors 2025). Takes a group's own sensor CSVs and hourly reference data, either as bayou's reference-data schema from bayou:public-air-monitors aqs.py or as a plain CSV. Averages to 1-hour and 24-hour values with EPA's 75% completeness rule and computes EPA's performance-target metrics: slope, intercept, R², RMSE/NRMSE, SD/CV and uptime. Covers PM2.5, PM10, O3, NO2, SO2 and CO. Scores each metric against EPA's non-regulatory targets (EPA/600/R-20/280 and companion reports) and writes the uncertainty and limitations block that Louisiana's CAMRA (La. R.S. 30:2383.9) asks for with any public release of sensor data, including how many hours exceeded 75% relative humidity, which the published test could not speak to. Use before a community group publishes sensor numbers, to state how far those numbers can be trusted. It is not certification, and it does not make a sensor's data usable as violation evidence."
+description: "Use before a community group publishes low-cost sensor (PurpleAir) numbers: collocation audit against a reference monitor with EPA performance metrics and the CAMRA uncertainty statement."
 argument-hint: health | audit --sensor F [--sensor F ...] --reference F [--param PM25] [column/tz options] [--out DIR] | validate durango | validate aqs
 allowed-tools: Bash, Read
 metadata:

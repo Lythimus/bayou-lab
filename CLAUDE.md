@@ -37,6 +37,13 @@ version is unchanged, so without a bump users keep running the old copy.
   root as `lf-source-locate` does (`BAYOU_ROOT`, a sibling checkout, or the plugin cache layout).
 - Heavy dependencies are pinned per call with `uv run -q --no-project --with ...`, never installed
   into the plugin.
+- Keys and passwords come from `scripts/bayou_creds.py` (environment, OS keyring, then bayou's
+  credentials file), an identical copy of bayou's; change it in bayou and copy it here. Python
+  imports it inside `try/except ImportError` as `no2x.py` does and calls `bayou_creds.get("NAME")`;
+  never parse the credentials file. A SKILL.md fetches a key inside the command that uses it,
+  `$(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/bayou_creds.py" get NAME)`, and never has Claude `Read`
+  the credentials file, which would put every stored key into the conversation. A new name also
+  gets an entry in bayou's `bayou-credentials.example.md`.
 - Every SKILL.md has a **Validation status** section: evidence tier (`regulatory`,
   `published method`, `exploratory`, or `failed`), the pre-declared pass rule, and the last result
   with its date. Write the pass rule before running the test; label later changes post hoc. A
