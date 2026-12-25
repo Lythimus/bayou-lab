@@ -1,12 +1,12 @@
 ---
 name: surface-no2
 description: "Use to model daily surface NO2 across the Texas-Louisiana Gulf South on a 1 km grid (TEMPO, weather, chemistry) to see how NO2 varies near fencelines or where there is no monitor. Modeled, not measured."
-argument-hint: health | fetch aqs|geoscf|gridmet|aef|static --data DIR | sites --data DIR | tempo --data DIR --tempo DIR | table --data DIR | train --data DIR --config P|S|S-noTEMPO | report --data DIR | parity|predict --data DIR --tempo DIR --out DIR (--parish NAME --state XX | --bbox S,W,N,E) [--results DIR] [--start --end] [--yes]
+argument-hint: health | fetch aqs|geoscf|gridmet|aef|static --data DIR | fetch geoscf --geoscf v2 --data DIR [--end] [--yes] | fetch tempo --tempo DIR [--start --end] [--yes] | sites --data DIR | tempo --data DIR --tempo DIR | table --data DIR | train --data DIR --config P|S|S-noTEMPO | report --data DIR | parity|predict --data DIR --tempo DIR --out DIR (--parish NAME --state XX | --bbox S,W,N,E) [--results DIR] [--start --end] [--yes]
 allowed-tools: Bash, Read
 metadata:
   freshness-cadence: "semiannual"
-  freshness-watch: "TEMPO NO2 L3 V04 (CMR collection C3685896708-LARC_CLOUD, OPeNDAP DAP4 subsetting at opendap.earthdata.nasa.gov; a V05 or reprocessing changes the inputs); GEOS-CF v1 OPeNDAP at opendap.nccs.nasa.gov/dods/gmao/geos-cf/assim (ends 2026-01-02; v2 at portal.nccs.nasa.gov/datashare/gmao/geos-cf has no subsetting server); gridMET THREDDS NCSS (thredds.northwestknowledge.net:8080, agg_met_*_1979_CurrentYear_CONUS); AQS AirData hourly_42602 zips and aqs_monitors.zip (Networks field NEAR ROAD); AlphaEarth Foundations copy at data.source.coop/tge-labs/aef (aef_index.parquet, bottom-up COGs, overviews); MRLC geoserver WCS coverage NLCD_2021_Impervious_L48; Copernicus GLO-90 on AWS; ORNL DAAC MODIS subset API (MOD44B); WorldPop 2020 1 km USA density; GRIP4 density zip at dataportaal.pbl.nl"
-  freshness-sources: "TEMPO NO2 L3 | irregular | V04 | -; GEOS-CF | final | v1 assim | -; AlphaEarth annual embeddings | annual | 2024 (as in the paper) | 2027-06; NLCD impervious | irregular | 2021 | -; MODIS VCF MOD44B | annual | 2023 | 2027-03; WorldPop 1 km | final | 2020 | -; GRIP4 | final | 2018 | -"
+  freshness-watch: "TEMPO NO2 L3 V04 (CMR collection C3685896708-LARC_CLOUD, OPeNDAP DAP4 subsetting at opendap.earthdata.nasa.gov; a V05 or reprocessing changes the inputs); GEOS-CF v1 OPeNDAP at opendap.nccs.nasa.gov/dods/gmao/geos-cf/assim (ends 2026-01-02); GEOS-CF v2 hindcast files at portal.nccs.nasa.gov/datashare/gmao/geos-cf/v2_hindcast/ana (2023-01 to 2025-08-04 08:30Z) and the running v2 analysis by OPeNDAP at opendap.nccs.nasa.gov/dods/gmao/geos-cf/v2/ana (from 2025-08-04 09:30Z); gridMET THREDDS NCSS (thredds.northwestknowledge.net:8080, agg_met_*_1979_CurrentYear_CONUS); AQS AirData hourly_42602 zips and aqs_monitors.zip (Networks field NEAR ROAD); AlphaEarth Foundations copy at data.source.coop/tge-labs/aef (aef_index.parquet, bottom-up COGs, overviews); MRLC geoserver WCS coverage NLCD_2021_Impervious_L48; Copernicus GLO-90 on AWS; ORNL DAAC MODIS subset API (MOD44B); WorldPop 2020 1 km USA density; GRIP4 density zip at dataportaal.pbl.nl"
+  freshness-sources: "TEMPO NO2 L3 | irregular | V04 | -; GEOS-CF v1 | final | v1 assim, to 2026-01-02 | -; GEOS-CF v2 | irregular | v2 hindcast to 2025-08-04, then v2 analysis | -; AlphaEarth annual embeddings | annual | 2024 (as in the paper) | 2027-06; NLCD impervious | irregular | 2021 | -; MODIS VCF MOD44B | annual | 2023 | 2027-03; WorldPop 1 km | final | 2020 | -; GRIP4 | final | 2018 | -"
 ---
 
 # Gulf South daily-maximum surface NO2 (TEMPO + machine learning)
@@ -28,7 +28,7 @@ doi 10.1021/acsestair.6c00187 (CC BY-NC-ND 4.0).
 ## Validation status
 
 Evidence tier: **published method** (citing the paper), since the pass rule below passed on
-2026-12-10. It was **exploratory** until then. The 90% intervals stay UNVALIDATED, and near-road
+2026-12-10 with GEOS-CF v1 and again on 2026-12-25 with v2 (days to 2025-08-03). It was **exploratory** until then. The 90% intervals stay UNVALIDATED, and near-road
 performance is poor; see the last result at the end of this section.
 
 **Pass rule, declared 2026-12-10, before any TEMPO value or model input was read against a
@@ -101,6 +101,45 @@ rows, maximum relative difference 2.2e-16) and inside a 2,850-cell parish window
 largest on `pr`). In that window 26% of cells had no MODIS VCF value (the whole 5 × 5 pixel
 block is water or fill) and so fall outside the area of applicability.
 
+### GEOS-CF v2 retrain (separate from the v1 record above)
+
+**Pass rule, declared 2026-12-24 and approved by the user, before any GEOS-CF v2 value was compared
+with a monitor.** Everything in the v1 rule stays the same (inputs, configurations, 100 trials,
+tuning ranges, folds, seeds) except that all seven GEOS-CF features come from the v2 hindcast for
+the whole period 2023-08-02 to 2025-06-30, and scikit-learn is pinned to 1.7.2. Pass requires all:
+1. S: mean RMSE over fold seeds 1-5 <= 7.67 ppb.
+2. S beats S-noTEMPO by >= 3% RMSE on the seed mean, and by >= 3% in at least 4 of the 5 seeds.
+3. P: mean RMSE over fold seeds 1-5 <= 7.67 ppb.
+4. `parity` passes at 22-051-1001 (Kenner) on the v2 table.
+
+*On failure:* the v2 surface is `exploratory`, prints `UNVALIDATED`, and is not reported as a
+finding. No loosening after a run.
+
+*Known before the run:* scikit-learn 1.8 and later barely re-randomize these folds between seeds
+(61-71% of same-fold site pairs shared, against 4% with 1.7.2), so `train` refuses them. Run 1's
+v1 parameters re-scored on 1.7.2 give P 6.755, S 5.994 and S-noTEMPO 6.215 ppb; S gains 3.55% on
+the mean but 2.8% on seed 2, so rule 2 has no margin even on v1.
+
+**Last result: PASS, 2026-12-25** (59 sites, 26,325 station-days; scikit-learn 1.7.2).
+1. S: mean RMSE 5.961 ppb (5.923-6.000 over the five seeds), limit 7.67.
+2. S against S-noTEMPO 6.176: 3.5% better on the mean (ratio 0.965). Per seed 3.7%, 3.0%, 3.5%,
+   3.4%, 3.8%; seed 2 is 2.97% and misses 3%, so the "4 of 5" condition is again met exactly, with
+   no margin.
+3. P: mean RMSE 6.739 ppb (6.673-6.834), limit 7.67.
+4. `parity` at 22-051-1001: PASS on the monitor's own cell, 465 rows, largest relative difference
+   4.5e-8 (`no2_iqr`), limit 1e-6.
+
+Reported: near-road sites under S 10.46 ppb, R2 0.20 (still poor). **90% intervals: UNVALIDATED**
+(held-out coverage 0.69, band 0.85-0.95). Train before 2025, test 2025: P 5.71 ppb, S 5.50, not a
+spatial holdout. Accuracy is about the same as on v1; what v2 buys is later days, not a better model.
+
+The inputs themselves moved a lot. Means over S's training rows, v1 to v2: NO2 7.3 to 3.2 ppb,
+SO2 2.1 to 0.4 ppb, CO 167 to 127 ppb, PM2.5 16.6 to 8.7 ug/m3, O3 38 to 42 ppb; HCHO and
+boundary-layer height within 2%. A model trained on one version must not be fed the other.
+
+*Not covered:* days after 2025-08-03, which use the running analysis (see Limits). `predict` labels
+any v2 grid that reaches them `exploratory` and prints `UNVALIDATED`.
+
 ## Choices the article leaves open
 
 Each was fixed before any model run and is part of what the pass rule tests.
@@ -110,7 +149,7 @@ Each was fixed before any model run and is part of what the pass rule tests.
 | TEMPO version | V3 | V04 (V3 ended 2025-09-16; V4 fixes V3's morning low bias) |
 | Inpainting vs regridding order | not stated | inpaint on the native 0.02 degree grid, then bilinear |
 | What "5% missing" counts | "pixels" | box cells failing the QA flag (clouds are not QA failures in V04: median 0.6% of cells fail QA, 58% have cloud fraction >= 0.2) |
-| GEOS-CF | v1 through Earth Engine | v1 through NCCS OPeNDAP, daily mean over the local day, bilinear |
+| GEOS-CF | v1 through Earth Engine | v1 through NCCS OPeNDAP, or the v2 hindcast files (its own pass rule above); daily mean over the local day, bilinear |
 | gridMET | Earth Engine | THREDDS NCSS, bilinear (wind direction nearest) |
 | Elevation | CGIAR SRTM | Copernicus GLO-90, cell mean |
 | Impervious | NLCD, year not stated | NLCD 2021 percent impervious, cell mean, as a fraction |
@@ -126,14 +165,16 @@ Each was fixed before any model run and is part of what the pass rule tests.
 
 - **Earthdata login** (free, personal) for TEMPO, kept in `~/.claude/bayou-credentials.md` as
   `EARTHDATA_USERNAME` / `EARTHDATA_PASSWORD`. The password goes only to `urs.earthdata.nasa.gov`.
-  The TEMPO granules are downloaded separately (one V04 L3 subset per scan for the box, about
-  1.4 MB each, 9,564 for the paper's period, 11.6 GB); `tempo` reads a folder of them.
+  `fetch tempo` downloads one V04 L3 subset per scan that touches the box (about 1.4 MB each,
+  9,564 for the paper's period, 11.6 GB) into the folder that `tempo` reads.
 - Everything else needs no account.
 - **Sizes for the paper's period**, to state before asking the user: AQS 95 MB; GEOS-CF about
   400 MB moved (box-wide hourly blocks; the server's cost is per time step), about 5 MB kept as
   daily means; gridMET 19 MB; AlphaEarth about 380 MB (23 tiles' 160 m overviews, cached for the
   surface); WorldPop 51 MB (its server refuses range reads); GRIP4 4 MB; NLCD, DEM and MODIS
-  windows under 10 MB. The GEOS-CF fetch takes 3-4 hours.
+  windows under 10 MB. The GEOS-CF v1 fetch takes 3-4 hours. **GEOS-CF v2 moves about 146 GB** for
+  the same period and keeps about 200 MB: the hindcast is whole global files, each variable one
+  compressed chunk, so range requests skip the unused variables but not the rest of the globe.
 - Every command takes `--data DIR`. Large data belongs wherever the user keeps it, never in the
   plugin.
 - Licences and attribution: TEMPO, GEOS-CF, gridMET, AQS, NLCD, MODIS are US government data.
@@ -147,9 +188,11 @@ Each was fixed before any model run and is part of what the pass rule tests.
 ```bash
 SNO2="uv run -q --no-project --with numpy --with scipy --with netCDF4 --with opencv-python-headless \
   --with rasterio --with pyproj --with requests --with truststore --with duckdb --with pandas \
-  --with lightgbm --with optuna --with scikit-learn --with shapely python -I ${CLAUDE_PLUGIN_ROOT}/skills/surface-no2/sno2.py"
+  --with lightgbm --with optuna --with scikit-learn==1.7.2 --with shapely --with h5py python -I ${CLAUDE_PLUGIN_ROOT}/skills/surface-no2/sno2.py"
 $SNO2 health
 $SNO2 fetch aqs --data DIR          # then: fetch gridmet | aef | static (need sites) | geoscf
+$SNO2 fetch geoscf --geoscf v2 --data NEWDIR --yes   # v2 instead of v1; never mixed in one folder
+$SNO2 fetch tempo --tempo TEMPO_DIR --yes            # needs the Earthdata login
 $SNO2 sites --data DIR              # daily-max target, site list, near-road flags
 $SNO2 tempo --data DIR --tempo TEMPO_DIR
 $SNO2 table --data DIR              # features/table_P.csv and table_S.csv
@@ -174,7 +217,7 @@ The window is the parish polygon (Census
 TIGERweb, `--parish` is the BASENAME) buffered by `--margin-km` (default 5) and snapped to the
 grid, or `--bbox S,W,N,E`. The period defaults to the training period, 2023-08-02 to 2025-06-30;
 `--end` may run to 2025-12-31 if GEOS-CF and TEMPO have been fetched that far (GEOS-CF v1 ends
-2026-01-02). gridMET (one request per variable for the window), a MODIS VCF subset per band, NLCD
+2026-01-02), and later on a v2 data folder, where days after 2025-08-03 print `UNVALIDATED`. gridMET (one request per variable for the window), a MODIS VCF subset per band, NLCD
 and AlphaEarth tiles are fetched for the window into `OUT/work_<window>_<start>_<end>`
 (`--work` to override); the run states the download size first and stops over 50 MB unless
 `--yes`.
@@ -228,7 +271,13 @@ map cell is spatial extrapolation. A cell with any missing location predictor is
   river parishes between Baton Rouge and New Orleans (St. Charles, St. John, St. James) have no
   NO2 monitor, so predictions there are extrapolation. The paper's weakest group is rural sites
   within 5 km of a large NOx source.
-- GEOS-CF v1 ends 2026-01-02, so this model cannot predict later days without retraining on v2.
+- GEOS-CF v1 ends 2026-01-02, so the v1 model cannot predict later days. The v2 model can, but
+  see the next point.
+- GEOS-CF v2 is two runs. The hindcast, which training uses, ends 2025-08-04 08:30Z; the running
+  analysis starts the next hour. No hour is missing, but the values jump: over the study box,
+  consecutive hours correlate at 0.98-0.99 within either run and 0.45-0.87 across the join
+  (one hour pair, checked 2026-12-24; both files name the same model version). Predictions after
+  2025-08-04 therefore use inputs from a run the model never trained on; no test covers that yet, so `predict` labels them `exploratory`.
 - Outputs are leads, not violation evidence. Louisiana's CAMRA (La. R.S. 30:2383.1 et seq.)
   limits how non-reference monitoring data may be used; see bayou's
   `skills/public-air-monitors/references/louisiana-camra-guidelines.md`.

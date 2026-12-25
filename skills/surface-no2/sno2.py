@@ -19,6 +19,13 @@ import urllib.parse
 import zipfile
 from pathlib import Path
 
+# Stored keys come from scripts/bayou_creds.py: environment, then the OS keyring, then the file.
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+try:
+    import bayou_creds
+except ImportError:  # a copy of this skill folder alone carries no stored keys
+    bayou_creds = None
+
 W, E, S, N = -98.9, -88.83, 28.6, 33.4          # article sec. 1.1
 START, END = dt.date(2023, 8, 2), dt.date(2025, 6, 30)
 RES = 0.01
@@ -278,6 +285,304 @@ def geoscf_daily(data):
                         lon=-180 + 0.25 * np.arange(lo0, lo1 + 1),
                         dates=np.array([x.isoformat() for x in days]), **out)
     print(f"geoscf: daily means for {sorted(out)} -> {d/'daily.npz'}")
+
+
+# ---------------------------------------------------------------- GEOS-CF v2 hindcast (NCCS datashare)
+
+GCF2 = "https://portal.nccs.nasa.gov/datashare/gmao/geos-cf/v2_hindcast/ana/"
+# One global file per hour, each variable a single gzipped global chunk (checked 2026-12-24), so
+# the box cannot be cut out remotely but the other ~60 variables can be left behind. aqc holds the
+# same NO2 array as chm in a file a tenth the size; only HCHO needs chm. v1's pm25_rh35_gcc is
+# v2's PM25_RH35; the feature keeps its name.
+GCF2_VARS = {  # feature name -> (collection, variable, scale to feature units, units expected)
+    "geos_no2": ("aqc", "NO2", 1e9, "mol mol-1"),
+    "geos_o3": ("aqc", "O3", 1e9, "mol mol-1"),
+    "geos_co": ("aqc", "CO", 1e9, "mol mol-1"),
+    "geos_hcho": ("chm", "HCHO", 1e9, "mol mol-1"),
+    "geos_so2": ("aqc", "SO2", 1e9, "mol mol-1"),
+    "PM25_RH35_GCC": ("aqc", "PM25_RH35", 1.0, "ug m-3"),
+    "ZPBL": ("met", "ZPBL", 1.0, "m"),
+}
+GCF2_FEATS = list(GCF2_VARS)
+GCF2_HINDCAST_END = dt.datetime(2025, 8, 4, 8, 30)     # its last hour; v2/ana starts the hour after
+GCF2_ANA = "https://opendap.nccs.nasa.gov/dods/gmao/geos-cf/v2/ana/"      # subsets on the server
+GCF2_HOUR_BYTES = 8.7e6             # moved per hour of data (measured 2026-12-24)
+RANGE_BLOCK = 65536                 # metadata reads are rounded out to this
+_SESSION = {}
+
+
+def gcf2_stamps(day):
+    """The 24 UTC half-hour stamps of one local (UTC-6) day."""
+    t0 = dt.datetime.combine(day, dt.time(0, 30)) - dt.timedelta(hours=LOCAL_OFFSET_H)
+    return [t0 + dt.timedelta(hours=h) for h in range(24)]
+
+
+def gcf2_url(coll, stamp):
+    return (f"{GCF2}Y{stamp:%Y}/M{stamp:%m}/D{stamp:%d}/CF2_hindcast.{coll}_tavg_1hr_glo_"
+            f"L1440x721_slv.{stamp:%Y%m%d_%H%M}z.R0.nc4")
+
+
+def range_get(url, a, b, retries=6):
+    """Bytes [a, b) of url and the file's full size. A 404 is FileNotFoundError, not retried."""
+    import requests
+    s = _SESSION.setdefault(os.getpid(), None) or requests.Session()
+    _SESSION[os.getpid()] = s
+    for k in range(retries):
+        try:
+            r = s.get(url, headers={**UA, "Range": f"bytes={a}-{b - 1}"}, timeout=60)
+            if r.status_code == 404:
+                raise FileNotFoundError(url)
+            r.raise_for_status()
+            if r.status_code != 206:
+                raise OSError(f"no range support (HTTP {r.status_code})")
+            size = int(r.headers["Content-Range"].split("/")[1])
+            if len(r.content) != min(b, size) - a:
+                raise OSError(f"short read of {url}")
+            return r.content, size
+        except FileNotFoundError:
+            raise
+        except (requests.RequestException, OSError):
+            if k == retries - 1:
+                raise
+            time.sleep(3 * (k + 1))
+
+
+class RangeFile(io.RawIOBase):
+    """Read-only seekable file over HTTP ranges: small reads through a block cache, large ones
+    (a variable's chunk) passed straight through."""
+
+    def __init__(self, url):
+        self.url, self.pos = url, 0
+        first, self.size = range_get(url, 0, RANGE_BLOCK)
+        self.cache = {0: first}
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off + (0, self.pos, self.size)[whence]
+        return self.pos
+
+    def _block(self, k):
+        if k not in self.cache:
+            a = k * RANGE_BLOCK
+            self.cache[k] = range_get(self.url, a, min(self.size, a + RANGE_BLOCK))[0]
+        return self.cache[k]
+
+    def readinto(self, buf):
+        a, n = self.pos, max(0, min(len(buf), self.size - self.pos))
+        if n > RANGE_BLOCK:
+            d = range_get(self.url, a, a + n)[0]
+        elif n:
+            k0, k1 = a // RANGE_BLOCK, (a + n - 1) // RANGE_BLOCK
+            d = b"".join(self._block(k) for k in range(k0, k1 + 1))[a - k0 * RANGE_BLOCK:][:n]
+        else:
+            return 0
+        buf[:n] = d
+        self.pos += n
+        return n
+
+
+def gcf_axes():
+    """Latitudes and longitudes of the kept box, the same for v1 and v2."""
+    import numpy as np
+    (la0, la1), (lo0, lo1) = GCF_LAT, GCF_LON
+    return -90 + 0.25 * np.arange(la0, la1 + 1), -180 + 0.25 * np.arange(lo0, lo1 + 1)
+
+
+def _axis_slice(have, want, name):
+    """Slice of a file's axis equal to the wanted coordinates; ValueError if it has none."""
+    import numpy as np
+    k = int(np.argmin(np.abs(have - want[0])))
+    s = slice(k, k + len(want))
+    if have[s].shape != want.shape or not np.allclose(have[s], want, atol=1e-6):
+        raise ValueError(f"{name} axis does not contain the study box on a 0.25 degree grid")
+    return s
+
+
+def gcf2_hour(stamp):
+    """Every feature's box for one hour, in the file's units. Checks the file's own time, grid
+    and units, so a renamed or changed file is an error, not a wrong feature."""
+    import h5py
+    lat, lon = gcf_axes()
+    out = {}
+    for coll in dict.fromkeys(v[0] for v in GCF2_VARS.values()):
+        url = gcf2_url(coll, stamp)
+        with h5py.File(RangeFile(url), "r") as f:
+            t = f["time"].attrs
+            got = (int(t["begin_date"][0]), int(t["begin_time"][0]) + round(float(f["time"][0])) * 100)
+            if got != (int(f"{stamp:%Y%m%d}"), int(f"{stamp:%H%M}00")):
+                raise ValueError(f"{url} holds time {got}")
+            sla, slo = _axis_slice(f["lat"][:], lat, "lat"), _axis_slice(f["lon"][:], lon, "lon")
+            for feat, (c, var, _, unit) in GCF2_VARS.items():
+                if c != coll:
+                    continue
+                u = f[var].attrs["units"]
+                u = u.decode() if isinstance(u, bytes) else str(u)
+                if u.strip() != unit:
+                    raise ValueError(f"{url} {var} is in {u!r}, expected {unit!r}")
+                a = f[var][...]
+                out[feat] = a.reshape(a.shape[-2:])[sla, slo].astype("float32")
+    return out
+
+
+def _ana_get(query, timeout, tries=6):
+    """GET from the subsetting server, which now and then accepts a request and never answers:
+    give up early and ask again."""
+    import requests
+    for k in range(tries):
+        try:
+            r = requests.get(GCF2_ANA + query, headers=UA, timeout=timeout)
+            r.raise_for_status()
+            return r
+        except requests.RequestException:
+            if k == tries - 1:
+                raise
+            time.sleep(2 * (k + 1))
+
+
+def gcf2_ana_span(coll="aqc"):
+    """First and last hour of the running v2 analysis on the subsetting server."""
+    import re
+    r = _ana_get(f"{coll}_tavg_1hr_glo_L1440x721_slv.das", timeout=15)
+    axis = re.search(r"\n\s*time \{(.*?)\}", r.text, re.S).group(1)      # lat and lon have these too
+    ends = [dt.datetime.strptime(re.search(rf'String {k} "([^"]+)"', axis).group(1), "%H:%Mz%d%b%Y")
+            for k in ("minimum", "maximum")]
+    size = int(re.search(r'String grads_size "(\d+)"', axis).group(1))
+    if size != (ends[1] - ends[0]).total_seconds() / 3600 + 1:
+        raise ValueError(f"{coll}: {size} time steps do not fill {ends[0]} to {ends[1]} hourly")
+    return tuple(ends)
+
+
+def gcf2_ana_hours(stamps):
+    """Every feature's box for consecutive hours of the running analysis: {feature: (n, lat, lon)}."""
+    (la0, la1), (lo0, lo1) = GCF_LAT, GCF_LON
+    out, span = {}, {}
+    for feat, (coll, var, _, _) in GCF2_VARS.items():
+        t0, t1 = span[coll] = span.get(coll) or gcf2_ana_span(coll)
+        if stamps[0] < t0 or stamps[-1] > t1:
+            raise ValueError(f"v2 analysis {coll} covers {t0} to {t1}, not {stamps[0]} to {stamps[-1]}")
+        a = int((stamps[0] - t0).total_seconds() // 3600)
+        b, v = a + len(stamps) - 1, var.lower()
+        lev = "" if coll == "met" else "[0]"
+        q = (f"{coll}_tavg_1hr_glo_L1440x721_slv.dods?{v}.{v}[{a}:{b}]{lev}"
+             f"[{la0}:{la1}][{lo0}:{lo1}]")
+        # The cost is per time step, so allow more time for longer requests.
+        out[feat] = dods_first_array(_ana_get(q, timeout=30 + 3 * len(stamps)).content).reshape(
+            len(stamps), la1 - la0 + 1, lo1 - lo0 + 1)
+    return out
+
+
+def gcf2_day(day):
+    """{feature: (24, lat, lon)} for one local day, from the hindcast, the running analysis, or
+    both on 2025-08-04, where one ends and the other starts."""
+    import numpy as np
+    stamps = gcf2_stamps(day)
+    old = [t for t in stamps if t <= GCF2_HINDCAST_END]
+    new = stamps[len(old):]
+    hours = [gcf2_hour(t) for t in old]
+    parts = {f: [h[f] for h in hours] for f in GCF2_FEATS}
+    if new:
+        for f, a in gcf2_ana_hours(new).items():
+            parts[f].extend(a)
+    return {f: np.stack(v) for f, v in parts.items()}
+
+
+def _gcf2_block(data, day):
+    return Path(data) / "geoscf" / "blocks_v2" / f"{day.isoformat()}.npz"
+
+
+def _gcf2_day(job):
+    """Fetch one local day's 24 hours into its block. Returns (day, None) or (day, reason)."""
+    import numpy as np
+    data, day = job
+    try:
+        hours = gcf2_day(day)
+    except Exception as e:      # any failed hour fails the day; nothing is averaged over fewer
+        return day, repr(e)
+    dest = _gcf2_block(data, day)
+    tmp = dest.with_name(dest.name + ".part")
+    with open(tmp, "wb") as fh:
+        np.savez_compressed(fh, **hours)
+    tmp.replace(dest)
+    return day, None
+
+
+def fetch_geoscf_v2(data, start=START, end=END, workers=4, yes=False):
+    """GEOS-CF v2 (hindcast, then the running analysis), one block per local day (resumable), then the same daily.npz v1
+    writes. Workers are processes: h5py holds one lock for every file object in a process."""
+    import numpy as np
+    from multiprocessing import Pool
+    if start < START or start > end:
+        die(f"the v2 fetch needs {START} <= start <= end, got {start} to {end}")
+    if gcf2_stamps(end)[-1] > GCF2_HINDCAST_END:
+        last = gcf2_ana_span()[1]
+        if gcf2_stamps(end)[-1] > last:
+            die(f"GEOS-CF v2 runs to {last:%Y-%m-%d %H:%M}Z, which does not complete local day {end}")
+    old = Path(data) / "geoscf" / "daily.npz"
+    if old.exists() and geoscf_source(data) != "v2":
+        die(f"{old} holds GEOS-CF v1; fetch v2 into a new --data folder")
+    days = list(daterange(start, end))
+    todo = [d for d in days if not _gcf2_block(data, d).exists()]
+    hind = sum(t <= GCF2_HINDCAST_END for d in todo for t in gcf2_stamps(d))
+    est = hind * GCF2_HOUR_BYTES + (len(todo) * 24 - hind) * 21 * 43 * 4 * len(GCF2_FEATS)
+    print(f"geoscf v2: {len(todo)} of {len(days)} days to fetch, about {est / 1e9:.1f} GB to move "
+          f"(about {len(days) * 0.6:.0f} MB kept)", flush=True)
+    if est > GATE_BYTES and not yes:
+        die(f"that is over the {GATE_BYTES / 1e6:.0f} MB gate; rerun with --yes to agree")
+    _gcf2_block(data, start).parent.mkdir(parents=True, exist_ok=True)
+    jobs, failed, t0 = [(str(data), d) for d in todo], [], time.time()
+
+    def drain(results):
+        for n, (day, err) in enumerate(results, 1):
+            if err:
+                failed.append(day)
+                print(f"FAILED {day}: {err}", flush=True)
+            if n % 10 == 0:
+                left = (time.time() - t0) / n * (len(jobs) - n) / 3600
+                print(f"  {n}/{len(jobs)} days, about {left:.1f} h left", flush=True)
+
+    if workers == 1:
+        drain(map(_gcf2_day, jobs))
+    elif jobs:
+        with Pool(workers) as pool:
+            drain(pool.imap_unordered(_gcf2_day, jobs))
+    if failed:
+        die(f"geoscf v2: {len(failed)} days failed ({', '.join(map(str, sorted(failed)[:5]))}); "
+            "rerun to retry them. daily.npz was not written")
+    geoscf_daily_v2(data, days)
+
+
+def geoscf_source(data):
+    """"v1" or "v2": which GEOS-CF the data folder's daily.npz was made from."""
+    import numpy as np
+    with np.load(Path(data) / "geoscf" / "daily.npz") as z:
+        return "v2" if "source" in z and str(z["source"]).startswith("v2") else "v1"
+
+
+def geoscf_daily_v2(data, days):
+    """Daily means over local days from the v2 blocks -> geoscf/daily.npz (feature units)."""
+    import numpy as np
+    out = {f: [] for f in GCF2_FEATS}
+    for d in days:
+        z = np.load(_gcf2_block(data, d))
+        for f in GCF2_FEATS:
+            h = z[f]
+            if h.shape[0] != 24:
+                die(f"geoscf v2 {d} {f}: {h.shape[0]} hours, expected 24")
+            h = np.where(h > 1e14, np.nan, h) * GCF2_VARS[f][2]
+            out[f].append(h.mean(axis=0).astype("float32"))
+    lat, lon = gcf_axes()
+    p = Path(data) / "geoscf" / "daily.npz"
+    np.savez_compressed(p, lat=lat, lon=lon, dates=np.array([d.isoformat() for d in days]),
+                        source=np.array("v2"), **{f: np.stack(v) for f, v in out.items()})
+    print(f"geoscf v2: daily means for {sorted(out)} -> {p}")
 
 
 # ---------------------------------------------------------------- gridMET (THREDDS NCSS)
@@ -611,6 +916,151 @@ TEMPO_SPATIAL = ["no2_local_std", "no2_grad_mag", "pollution_grad_mag", "no2_lap
                  "no2_mean_inpainted_max_9x9", "no2_mean_inpainted_mean_15x15",
                  "no2_mean_inpainted_max_15x15"] + SECTORS
 TEMPO_COLS = (["eff_cloud_fraction_mean"] + TEMPO_STATS + TEMPO_SPATIAL)
+
+
+TEMPO_COLLECTION = "C3685896708-LARC_CLOUD"
+TEMPO_VARS = ["product/vertical_column_troposphere", "product/main_data_quality_flag",
+              "support_data/eff_cloud_fraction"]
+TEMPO_BOX = "[730:969][3455:3958]"        # the study box on the V04 grid: 240 x 504 cells
+TEMPO_ORIGIN = (28.61, -98.89)            # its first latitude and longitude
+TEMPO_GRANULE_BYTES = 1.4e6
+LOGIN_HOST = "urs.earthdata.nasa.gov"
+
+
+def earthdata_login():
+    names = ("EARTHDATA_USERNAME", "EARTHDATA_PASSWORD")
+    got = [(bayou_creds.get(n) if bayou_creds else os.environ.get(n)) for n in names]
+    if not all(got):
+        die("TEMPO needs a free Earthdata login: store EARTHDATA_USERNAME and EARTHDATA_PASSWORD "
+            "with scripts/bayou_creds.py")
+    return tuple(got)
+
+
+def earthdata_session():
+    """A session that logs in when OPeNDAP redirects to Earthdata, and gives the password to
+    that host over https only."""
+    import requests
+    from requests.auth import _basic_auth_str
+    header = _basic_auth_str(*earthdata_login())
+
+    class Session(requests.Session):
+        def rebuild_auth(self, prepared, response):
+            prepared.headers.pop("Authorization", None)
+            u = urllib.parse.urlsplit(prepared.url)
+            if u.scheme == "https" and u.hostname == LOGIN_HOST:
+                prepared.headers["Authorization"] = header
+
+    s = Session()
+    s.trust_env = False                    # a ~/.netrc must not add a login of its own
+    return s
+
+
+def _granule_local(name):
+    t = dt.datetime.strptime(name.split("_")[4], "%Y%m%dT%H%M%SZ")
+    return t + dt.timedelta(hours=LOCAL_OFFSET_H)
+
+
+def tempo_catalogue(start, end):
+    """V04 L3 granules (no extension) that touch the study box on local days start..end."""
+    import requests
+    t0 = dt.datetime.combine(start, dt.time(0)) - dt.timedelta(hours=LOCAL_OFFSET_H)
+    t1 = dt.datetime.combine(end + dt.timedelta(days=1), dt.time(0)) - dt.timedelta(hours=LOCAL_OFFSET_H)
+    q = {"collection_concept_id": TEMPO_COLLECTION, "page_size": 2000,
+         "temporal": f"{t0:%Y-%m-%dT%H:%M:%SZ},{t1:%Y-%m-%dT%H:%M:%SZ}",
+         "bounding_box": f"{W},{S},{E},{N}"}      # drops partial scans of other regions
+    names, h = set(), dict(UA)
+    while True:
+        r = requests.get("https://cmr.earthdata.nasa.gov/search/granules.umm_json", params=q,
+                         headers=h, timeout=120)
+        r.raise_for_status()
+        items = r.json()["items"]
+        names.update(i["umm"]["GranuleUR"].removesuffix(".nc") for i in items)
+        if not items or "CMR-Search-After" not in r.headers:
+            break
+        h["CMR-Search-After"] = r.headers["CMR-Search-After"]
+    return sorted(n for n in names if start <= _granule_local(n).date() <= end)
+
+
+def tempo_download(session, name, retries=5):
+    """The study-box subset of one granule, as bytes."""
+    import requests
+    ce = ";".join([f"/{v}[0]{TEMPO_BOX}" for v in TEMPO_VARS]
+                  + ["/latitude" + TEMPO_BOX.split("]")[0] + "]",
+                     "/longitude[" + TEMPO_BOX.split("[")[2], "/time"])
+    url = (f"https://opendap.earthdata.nasa.gov/collections/{TEMPO_COLLECTION}/granules/{name}.nc"
+           f".dap.nc4?dap4.ce={urllib.parse.quote(ce, safe='')}")
+    for k in range(retries):
+        try:
+            r = session.get(url, headers=UA, timeout=180)
+            r.raise_for_status()
+            return r.content
+        except requests.RequestException as e:
+            code = getattr(e.response, "status_code", None)
+            if code in (400, 401, 403, 404) or k == retries - 1:
+                raise
+            time.sleep(5 * (k + 1))
+
+
+def check_granule(path):
+    """Raise unless the file is the study box and every variable's values can be read. A damaged
+    file can still open and show the right shapes, so the values are read too."""
+    import netCDF4
+    with netCDF4.Dataset(path) as ds:
+        lat, lon = ds["latitude"][:], ds["longitude"][:]
+        if (lat.shape, lon.shape) != ((240,), (504,)) or \
+                abs(lat[0] - TEMPO_ORIGIN[0]) > 1e-3 or abs(lon[0] - TEMPO_ORIGIN[1]) > 1e-3:
+            raise ValueError("not the study box")
+        for v in TEMPO_VARS:
+            if ds[v].shape != (1, 240, 504):
+                raise ValueError(f"{v} is not the study box")
+            ds[v][...]                     # decompresses every chunk; RuntimeError if damaged
+
+
+def fetch_tempo(tempo_dir, start=START, end=END, workers=4, yes=False):
+    """Download the study-box subset of every V04 scan not already in tempo_dir."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    out = Path(tempo_dir)
+    names = tempo_catalogue(start, end)
+    have = {p.name for p in out.glob("TEMPO_NO2_L3_V04_*.nc4")} if out.is_dir() else set()
+    todo = [n for n in names if f"{n}.nc4" not in have]
+    est = len(todo) * TEMPO_GRANULE_BYTES
+    print(f"tempo: {len(todo)} of {len(names)} granules to fetch, about {est / 1e9:.1f} GB", flush=True)
+    if est > GATE_BYTES and not yes:
+        die(f"that is over the {GATE_BYTES / 1e6:.0f} MB gate; rerun with --yes to agree")
+    if not todo:
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    local, first = threading.local(), earthdata_session()
+    lock = threading.Lock()                # the netCDF library is not thread-safe
+
+    def one(name):
+        s = getattr(local, "s", None)
+        if s is None:
+            s = local.s = earthdata_session() if workers > 1 else first
+        tmp = out / f"{name}.part"
+        try:
+            tmp.write_bytes(tempo_download(s, name))
+            with lock:
+                check_granule(tmp)
+            tmp.replace(out / f"{name}.nc4")
+            return None
+        except Exception as e:
+            tmp.unlink(missing_ok=True)
+            return f"{name}: {e!r}"
+
+    failed, t0 = [], time.time()
+    with ThreadPoolExecutor(workers) as ex:
+        for n, err in enumerate(ex.map(one, todo), 1):
+            if err:
+                failed.append(err)
+                print(f"FAILED {err}", flush=True)
+            if n % 200 == 0:
+                print(f"  {n}/{len(todo)} granules, about "
+                      f"{(time.time() - t0) / n * (len(todo) - n) / 60:.0f} min left", flush=True)
+    if failed:
+        die(f"tempo: {len(failed)} granules failed; rerun to retry them")
+    print(f"tempo: {len(todo)} granules -> {out}")
 
 
 def tempo_files_by_day(tempo_dir):
@@ -1257,6 +1707,23 @@ def folds(t, seed):
     return list(cv.split(t, t["state"], groups=t["site"]))
 
 
+def check_reshuffled(t, seeds):
+    """Stop if the fold seeds do not re-randomize the folds. scikit-learn 1.8 and later keep most
+    sites together whatever the seed (61-71% of same-fold pairs shared between seeds on the
+    training sites, 4% with 1.7.2; checked 2026-12-24), which would make "4 of 5 seeds" one test
+    counted five times."""
+    from itertools import combinations
+    pairs = []
+    for sd in seeds:
+        sites = [sorted(t["site"].iloc[te].unique()) for _, te in folds(t, sd)]
+        pairs.append({p for f in sites for p in combinations(f, 2)})
+    shared = [len(a & b) / max(1, len(a | b)) for a, b in combinations(pairs, 2)]
+    if shared and sum(shared) / len(shared) > 0.3:
+        import sklearn
+        die(f"fold seeds share {100 * sum(shared) / len(shared):.0f}% of same-fold site pairs under "
+            f"scikit-learn {sklearn.__version__}, so they are not independent; use scikit-learn 1.7.2")
+
+
 def lgb_model(params, n_jobs=-1, **kw):
     import lightgbm as lgb
     return lgb.LGBMRegressor(subsample_freq=1, verbose=-1, n_jobs=n_jobs, random_state=0,
@@ -1302,6 +1769,7 @@ def train(data, config, trials, seeds):
     t, feats = load_table(data, config)
     out = Path(data) / "results"
     out.mkdir(exist_ok=True)
+    check_reshuffled(t, seeds)
     fl0 = folds(t, 0)
     log = open(out / f"{config}_tuning.log", "a")
 
@@ -1401,7 +1869,7 @@ def report(data):
 def health():
     import importlib
     bad = [m for m in ("numpy", "scipy", "netCDF4", "cv2", "rasterio", "pyproj", "requests",
-                       "lightgbm", "optuna", "sklearn", "pandas", "duckdb", "shapely")
+                       "lightgbm", "optuna", "sklearn", "pandas", "duckdb", "shapely", "h5py")
            if importlib.util.find_spec(m) is None]
     print("missing modules: " + (", ".join(bad) if bad else "none"))
 
@@ -1463,7 +1931,8 @@ def aoa_apply(fit, X):
 
 PARITY_RTOL = 1e-6
 TIER = "published method"
-PASS_RULE_DATE = "2026-12-10"
+PASS_RULE_DATE = {"v1": "2026-12-10", "v2": "2026-12-24"}     # declared, by GEOS-CF version
+GCF2_TESTED_END = dt.date(2025, 8, 3)     # last local day wholly from the v2 hindcast
 CAVEAT = ("Modeled estimate, not a measurement: the daily maximum of hourly NO2 over a 0.01 degree "
           "(about 1 km) cell from the surface-no2 config-S model (Murray et al. 2026 method). It "
           "cannot show NAAQS attainment, underpredicts the highest days, and averages away "
@@ -1573,6 +2042,19 @@ def season_of(d):
     return {12: 0, 1: 0, 2: 0, 3: 1, 4: 1, 5: 1, 6: 2, 7: 2, 8: 2}.get(d.month, 3)
 
 
+def grid_tier(passed, source, end):
+    """(tier, message or None) for a grid ending on `end`. A v2 grid that runs into the running
+    analysis is exploratory even after a pass: the rule tested hindcast inputs only."""
+    if not passed:
+        return "exploratory", ("UNVALIDATED: the surface-no2 pass rule has not passed for this "
+                               "data folder; this is not a finding.")
+    if source == "v2" and end > GCF2_TESTED_END:
+        return "exploratory", (f"UNVALIDATED: days after {GCF2_TESTED_END} use the running GEOS-CF v2 "
+                               "analysis, whose values jump from the hindcast the model was trained "
+                               "and tested on; this is not a finding.")
+    return TIER, None
+
+
 def summarize(arr, dates):
     """Period summaries of a (time, lat, lon) daily-max array."""
     import warnings
@@ -1661,7 +2143,7 @@ def write_grid(out_dir, win, dates, daily, has_tempo, summ, dist_km, di, aoa, in
     lat = np.array([cell_centre(i, 0)[0] for i in range(win["i0"], win["i1"] + 1)])
     lon = np.array([cell_centre(0, j)[1] for j in range(win["j0"], win["j1"] + 1)])
     a = {"Conventions": "CF-1.8", "title": "surface-no2 config-S daily maximum NO2",
-         "config": "S", "tier": TIER, "pass_rule_date": PASS_RULE_DATE,
+         "config": "S", "tier": TIER, "pass_rule_date": PASS_RULE_DATE["v1"],
          "period": f"{dates[0]}/{dates[-1]}", "caveat": CAVEAT, "camra": CAMRA,
          "attribution": ATTRIBUTION, "window": win["name"], "grid_resolution_deg": RES}
     a.update(attrs)
@@ -1737,8 +2219,9 @@ def _period(a):
     end = dt.date.fromisoformat(a.end) if a.end else END
     if start < START:
         die(f"--start {start} is before the inputs begin ({START})")
-    if end > dt.date(2025, 12, 31):
-        die(f"--end {end} is past 2025-12-31 (GEOS-CF v1 ends 2026-01-02)")
+    if end > dt.date(2025, 12, 31) and geoscf_source(a.data) == "v1":
+        die(f"--end {end} is past 2025-12-31 (GEOS-CF v1 ends 2026-01-02); use a data folder "
+            "fetched and trained with --geoscf v2")
     if start > end:
         die("--start is after --end")
     return start, end
@@ -1775,10 +2258,10 @@ def predict(a):
     if not res.exists():
         die(f"{res} is missing: run train and report first; the grid's tier comes from it")
     passed = json.loads(res.read_text()).get("pass") is True
-    tier = TIER if passed else "exploratory"
-    if not passed:
-        print("UNVALIDATED: the surface-no2 pass rule has not passed for this data folder; "
-              "this is not a finding.")
+    source = geoscf_source(a.data)
+    tier, warning = grid_tier(passed, source, end)
+    if warning:
+        print(warning)
     fetch_window(a.data, win, wdir, a.yes, start, end)
     model, sha = final_model(a.data, rdir)
     tS, _ = load_table(a.data, "S")
@@ -1831,7 +2314,8 @@ def predict(a):
               f"ppb, bias {r.get('bias', float('nan')):+.2f} ppb over {len(r['seeds'])} seeds")
     if not lc:
         print("  none: no config-S training monitor within 25 km of the window")
-    attrs = {"params_sha256": sha, "tier": tier, "local_check": json.dumps(lc),
+    attrs = {"params_sha256": sha, "tier": tier, "pass_rule_date": PASS_RULE_DATE[source],
+             "geoscf": source, "local_check": json.dumps(lc),
              "parity": (wdir / "parity.json").read_text(), "code_sha256": code_sha256()}
     p = write_grid(a.out, win, days, daily, ht, summ, dist, di, aoa, inpoly, attrs)
     pop_cells = int(inpoly.sum())
@@ -1848,8 +2332,15 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("health")
     f = sub.add_parser("fetch", help="download one input into --data")
-    f.add_argument("input", choices=["aqs", "geoscf", "gridmet", "aef", "static"])
-    f.add_argument("--data", required=True)
+    f.add_argument("input", choices=["aqs", "geoscf", "gridmet", "aef", "static", "tempo"])
+    f.add_argument("--data", help="data folder (every input but tempo)")
+    f.add_argument("--tempo", help="fetch tempo: folder for the granules")
+    f.add_argument("--geoscf", choices=["v1", "v2"], default="v1",
+                   help="fetch geoscf: v1 OPeNDAP, or the v2 hindcast")
+    f.add_argument("--start", help="tempo and geoscf v2: first local day")
+    f.add_argument("--end", help="tempo and geoscf v2: last local day")
+    f.add_argument("--workers", type=int, default=4, help="tempo and geoscf v2: connections")
+    f.add_argument("--yes", action="store_true", help="agree to a download over 50 MB")
     s = sub.add_parser("sites", help="daily-max target and site list from the AQS files")
     s.add_argument("--data", required=True)
     t = sub.add_parser("tempo", help="TEMPO daily features at every site, configs P and S")
@@ -1889,6 +2380,15 @@ def main(argv=None):
     if a.cmd == "health":
         return health()
     if a.cmd == "fetch":
+        start = dt.date.fromisoformat(a.start) if a.start else START
+        end = dt.date.fromisoformat(a.end) if a.end else END
+        if a.input == "tempo":
+            return fetch_tempo(a.tempo or die("fetch tempo needs --tempo DIR"), start, end,
+                               a.workers, a.yes)
+        if not a.data:
+            die(f"fetch {a.input} needs --data DIR")
+        if a.input == "geoscf" and a.geoscf == "v2":
+            return fetch_geoscf_v2(a.data, start, end, a.workers, a.yes)
         return {"aqs": fetch_aqs, "geoscf": fetch_geoscf, "gridmet": fetch_gridmet,
                 "aef": fetch_aef, "static": fetch_static}[a.input](a.data)
     if a.cmd == "sites":
