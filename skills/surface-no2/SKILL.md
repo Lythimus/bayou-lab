@@ -140,6 +140,25 @@ boundary-layer height within 2%. A model trained on one version must not be fed 
 *Not covered:* days after 2025-08-03, which use the running analysis (see Limits). `predict` labels
 any v2 grid that reaches them `exploratory` and prints `UNVALIDATED`.
 
+### Added input tested and rejected: traffic volume (2026-12-26)
+
+**FAILED; the shipped model is unchanged.** Five per-cell traffic features (vehicle-km a day in the
+cell, within 1 km and within 5 km; truck vehicle-km within 1 km; distance to a road with 50,000 or
+more vehicles a day) from FHWA's HPMS 2024 layer were added to config S on GEOS-CF v2. The rule was
+declared before any scored run, and all three parts had to hold:
+
+| Part | Limit | Result |
+|---|---|---|
+| RMSE at the 8 near-road sites, mean of 5 model seeds | <= 9.41 ppb (10% below S) | 10.37 ppb, 1.3% below S rerun the same way (10.50): **fail** |
+| Near-road sites that improve | >= 6 of 8 | 7 of 8, by 0.01 to 0.33 ppb: pass |
+| Mean RMSE at the other sites | <= 5.99 ppb | 5.982 ppb (S: 5.961): pass |
+
+Reported, not gated: with near-road sites also in training (config P's settings, not retuned), traffic
+lowers held-out near-road RMSE from 10.29 to 9.71 ppb (5.6%). Testing that as a model would need its
+own rule. The counts are yearly averages, so they cannot follow day-to-day traffic; ramps, local
+streets and roads without a count were left out. To rerun: `sno2_traffic.py` (`fetch`, `train`, `score`). For the
+traffic on roads near one point, use `bayou:road-traffic`.
+
 ## Choices the article leaves open
 
 Each was fixed before any model run and is part of what the pass rule tests.
