@@ -159,6 +159,44 @@ own rule. The counts are yearly averages, so they cannot follow day-to-day traff
 streets and roads without a count were left out. To rerun: `sno2_traffic.py` (`fetch`, `train`, `score`). For the
 traffic on roads near one point, use `bayou:road-traffic`.
 
+### Added input tested and rejected: facility NOx (2026-12-26)
+
+**FAILED; the shipped model is unchanged.** Five features (tons a year within 5 km, distance-weighted tons
+within 20 km, distance to the nearest 100 t/yr source, and each day's upwind NOx within 50 km, in total and
+from power plants alone) from EPA's 2023 National Emissions Inventory and CAMPD daily power-plant data, added
+to config S and tuned the same way. Pass rule declared before scoring, for the 13 non-near-road sites with
+500 t/yr or more within 5 km:
+
+| Test | Config S (rerun) | With facility NOx | Needed | Result |
+|---|---|---|---|---|
+| RMSE at the 13 sites | 6.75 ppb | 6.44 (4.5% lower) | 6.39 or lower, and 5% lower | fail |
+| Sites improved | | 9 of 13 | 10 | fail |
+| RMSE at the other 38 sites | 5.68 ppb | 5.62 | 5.70 or lower | pass |
+
+Reported, not gated: over all sites RMSE fell from 5.97 to 5.84 ppb, while facilities shuffled between sites
+gave 6.02. The bias on the highest 10% of days barely moved (-8.7 to -8.5 ppb), near-road sites got worse
+(10.50 to 10.78), and a model trained before 2025 did no better on 2025 (5.50 to 5.51). The largest gain was at
+one Houston site (12.1 to 11.1). To rerun: `sno2_nox.py` (`download`, `features`, `train`, `score`).
+
+### Added input tested and rejected: TROPOMI NO2 (2026-12-26)
+
+**FAILED; the shipped model is unchanged.** Four columns from the Sentinel-5P afternoon overpass (NO2 column at the
+nearest good pixel, mean and maximum within 15 km, and the share of good pixels, quality value above 0.75), added
+to config S and tuned the same way. Pass rule declared before scoring, for the 2,232 station-days with no TEMPO NO2
+and a usable TROPOMI reading:
+
+| Test | Config S (rerun) | With TROPOMI | Needed | Result |
+|---|---|---|---|---|
+| RMSE on those station-days | 5.81 ppb | 5.73 (1.4% lower) | 3% lower | fail |
+| 95% interval of the change, resampling days | | -0.13 to -0.04 ppb | below zero | pass |
+| RMSE on all station-days | 5.97 ppb | 5.95 | no higher | pass |
+| Gain from shuffled readings | | 0.004 of 0.083 ppb | under half | pass |
+
+So the readings carry a real but small signal. TROPOMI covers 24% of the station-days TEMPO misses, since cloud
+blocks both. Reported, not gated: the gain was 0.15 ppb on likely TEMPO outages and 0.04 on cloudy days, and a model
+trained before 2025 did worse on 2025's target days (5.98 to 6.06). To rerun: `sno2_tropomi.py` (`download`, which
+reads about 5 GB, then `features`, `train`, `score`).
+
 ## Choices the article leaves open
 
 Each was fixed before any model run and is part of what the pass rule tests.
