@@ -197,6 +197,29 @@ blocks both. Reported, not gated: the gain was 0.15 ppb on likely TEMPO outages 
 trained before 2025 did worse on 2025's target days (5.98 to 6.06). To rerun: `sno2_tropomi.py` (`download`, which
 reads about 5 GB, then `features`, `train`, `score`).
 
+### Other pollutant tested and rejected: ozone (2026-12-27)
+
+**FAILED; no ozone map is made from this model.** Target: EPA's daily maximum 8-hour ozone at 85 monitors (59 Texas,
+22 Louisiana, 4 Mississippi), 55,451 site-days, 2023-08-02 to 2025-06-30. The model gets the same day's ozone at the
+other monitors (kriged, inverse-distance and nearest) beside GEOS-CF v2, weather, calendar, land and AlphaEarth inputs.
+It was compared with kriging those monitors alone. Pass rule declared before scoring, means over five fold seeds:
+
+| Test | Kriging alone | Model | Needed | Result |
+|---|---|---|---|---|
+| RMSE on all site-days | 4.07 ppb | 4.01 (1.4% lower) | 10% lower | fail |
+| 95% interval of the change, resampling sites | | -0.17 to +0.06 ppb | below zero | fail |
+| RMSE on 919 site-days above 70 ppb | 9.0627 ppb | 9.0631 | no higher | fail |
+| RMSE at Louisiana sites | 3.77 ppb | 3.78 | no higher | fail |
+| RMSE with sites within 50 km held out together | 6.47 ppb | 5.81 (10.1% lower) | lower | pass |
+
+Near other monitors, kriging alone does as well. The model helps when all monitors within 50 km are held out, but a map
+limited to such places would need its own rule and data not used here. Reported, not gated: on days above 70 ppb the
+model reads 5.3 ppb low on average and kriging 6.0; without the other monitors' ozone the model's RMSE is 4.64; its 90%
+intervals covered 75%; GEOS-CF ozone alone, uncorrected, 12.5. Trained before 2025 and tested on 2025 at the same
+monitors, 3.14 against 3.58 for kriging, which says nothing about places without a monitor. TEMPO inputs were to be
+tried only on a pass, so were not run. To rerun: `sno2_ozone.py` (`sites`, `fetch`, `table`, `baseline`, `train`,
+`score`), with the packages listed under Script.
+
 ## Choices the article leaves open
 
 Each was fixed before any model run and is part of what the pass rule tests.
