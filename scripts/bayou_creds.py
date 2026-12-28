@@ -15,8 +15,8 @@ that uses the key instead of reading the credentials file. First hit wins:
 Headless Linux, WSL and containers usually have no keyring, and there the file is the store. Set
 BAYOU_KEYRING=0 to skip the keyring, or BAYOU_KEYRING_CMD to the `keyring` command's path when it is
 neither on PATH nor in ~/.local/bin. Settings that are not secrets (hosts, paths, URLs, account
-emails) always stay in the file, where shell scripts and copied templates such as campaign-site's
-deploy.sh read them directly.
+emails) are stored and looked up the same way as keys, so shell scripts must ask this script for
+them (`env` below) instead of reading the file.
 
   bayou_creds.py get NAME [NAME ...] [--default VALUE]   value of the first NAME that is set
   bayou_creds.py env NAME [NAME ...]                     `export` lines for eval, for names that are set
@@ -45,7 +45,6 @@ ALIASES = {"courtlistener token": "COURTLISTENER_TOKEN"}
 SECTION_ALIASES = {"pacer": {"username": "PACER_USERNAME", "password": "PACER_PASSWORD"}}
 # Template placeholders such as <key> and notes such as "(add when available)" or "(in keyring)".
 STORED_ELSEWHERE = "(in keyring)"
-SETTING = re.compile(r"(_URL|_ENDPOINT|_ROOT|_HOST|_EMAIL|_FORMAT|_SECRETS|_CACHE)$")
 TIMEOUT = 20
 
 _keyring_cache = {}
@@ -301,17 +300,13 @@ NO_KEYRING_HINT = ("No OS keyring found, so secrets are kept in the file. On mac
                    "is the usual store.")
 
 
-def is_setting(name):
-    return bool(SETTING.search(name))
-
-
 def cmd_set(a):
     if not NAME.match(a.name):
         sys.exit("bayou_creds: use an upper-case NAME such as CAMPD_API_KEY")
     value = sys.stdin.readline().strip() if not sys.stdin.isatty() else __import__("getpass").getpass(a.name + ": ")
     if not value:
         sys.exit("bayou_creds: empty value, nothing stored")
-    if keyring_backend() and not a.file and not is_setting(a.name):
+    if keyring_backend() and not a.file:
         keyring_set(a.name, value)
         if keyring_get(a.name) != value:
             sys.exit("bayou_creds: the keyring did not return what was stored")
@@ -319,7 +314,7 @@ def cmd_set(a):
     else:
         file_set(a.name, value)
         print("stored %s in %s" % (a.name, credentials_path()))
-        if not a.file and not is_setting(a.name) and os.environ.get("BAYOU_KEYRING", "1") != "0":
+        if not a.file and os.environ.get("BAYOU_KEYRING", "1") != "0":
             print(NO_KEYRING_HINT, file=sys.stderr)
 
 
@@ -339,9 +334,6 @@ def cmd_migrate(a):
     done, failed = set(), []
     for _, name, value, _ in entries:
         if not name or value is None or name in done:
-            continue
-        if is_setting(name):
-            print("%-28s left in the file (a setting, not a secret)" % name)
             continue
         held = keyring_get(name)
         if held == value:
