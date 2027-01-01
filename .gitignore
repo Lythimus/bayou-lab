@@ -14,6 +14,9 @@ research/
 *.ckpt
 data/
 
+# 
+.claude/settings.local.json
+
 # Python
 __pycache__/
 *.pyc

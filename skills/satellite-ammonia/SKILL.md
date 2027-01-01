@@ -21,7 +21,7 @@ It cannot separate plants within about 20 km of each other, and it says nothing 
 
 Evidence tier (bayou-lab README): `ammonia` is **exploratory**. It passed two tests on 2026-12-25, the second at
 unseen industrial sites, but both compare it with other satellite estimates (Dammers et al. 2019), which is not ground
-truth. It has never been checked against a stack, and it simplifies the published method. `ethylene` is a lookup of published detections (Franco et al. 2022) and estimates nothing.
+truth. It has never been checked against a stack or aircraft measurement, and it simplifies the published method. `ethylene` is a lookup of published detections (Franco et al. 2022) and estimates nothing.
 
 **Test 1. Pass rule, approved by the user 2026-12-25 before any North American estimate was computed.** The
 published values, and the European tuning below, had been seen.
@@ -121,6 +121,22 @@ of the paper's method. No limit, site or result changed either time.
 - Against the other instrument it does worse than the paper's own method, and would miss both 0.6 and two-thirds.
 - Rerun on the 39 test 1 sites (already seen, so not a test), the new method gives 1.29, 0.83 and 82%, and Donaldsonville
   13.9 against 15.4 kt/yr.
+
+**Search for ground truth, 2026-12-31: too few sites for a test.** Two fertilizer plants were found with an ammonia rate
+measured from aircraft: Enid, Oklahoma (350 ± 50 and 730 ± 125 kg/h on two days in 2016, about 3 and 6 kt/yr;
+[Schobesberger et al. 2023](https://doi.org/10.5194/amt-16-247-2023)) and Piesteritz, Germany (about 2.2 kt/yr on two flights, or up to
+about 12 on the first if the plume did not rise, which the authors think less likely; [Noppen et al. 2023](https://doi.org/10.1016/j.rse.2023.113559)). Both best estimates are
+below IASI's detection limit of about 9.5 kt/yr, so this skill's estimate was not compared with them. The tier is unchanged.
+
+- **Lifetime.** No measured lifetime was found for a plant's plume. Near Colorado feedlots on hot, dry middays, ammonia was lost at a
+  rate equal to a lifetime of about 2.8-3.2 h
+  ([Juncosa Calahorrano et al. 2025](https://doi.org/10.1029/2024JD041559); the conversion is ours). That is inside the 1.2-3.5 h
+  range used here. It does not validate 2.5 h at a fertilizer plant.
+- **Plume imaging,** also from satellites but with no assumed lifetime, disagrees with the published 2.5 h IASI values in both
+  directions: about three times higher at Khor Al Zubair, Iraq (where the published CrIS value agrees with the imaging), and
+  less than half at Tolyatti, Russia
+  ([Tijhuis et al. 2026](https://doi.org/10.5194/amt-19-7131-2026), medians of detected scenes). These are single moments, not
+  yearly means, so they do not show which is right.
 
 ## Script
 
