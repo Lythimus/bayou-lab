@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""monitor-normalise: weather-normalised change at a monitor around a dated event.
+"""monitor-normalise: change at a monitor around a dated event, and breakpoints in its record.
 
 Run through uv (see SKILL.md for the full line):
   uv run -q --no-project --with numpy --with pandas --with requests --with truststore \
       python3 mnorm.py <command> ...
 
-Exit codes: 1 test failed, 2 usage, 3 no data, 4 gate refused, 5 source down or R missing.
+Exit codes: 2 usage, 3 no data, 4 gate refused, 5 source down or R missing.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "monitor-wind"))
 import mwind  # noqa: E402
 import mwind_core  # noqa: E402
+import stepcore  # noqa: E402
 
 Stop = mwind.Stop
 R_LIB = os.path.expanduser("~/.cache/bayou-lab/R/monitor-normalise")
@@ -32,15 +33,14 @@ INHG_HPA = 33.8639
 N_REFITS, N_TREES, N_DRAWS, BLOCK_DAYS = 50, 300, 10, 7
 # Half the cores: a full set of refits runs for many minutes and the machine is in use.
 THREADS = int(os.environ.get("MNORM_THREADS", 0)) or max(1, (os.cpu_count() or 2) // 2)
-MIN_COVER = 0.75
+LIMITS = os.path.join(HERE, "step_limits.json")
+# The years the limits in step_limits.json come from.
+LIMIT_YEARS = ("2013-01-01", "2019-01-01")
+NO2, PPB, MIN_PPB, SECTOR_WIDTH = "42602", "parts per billion", 5.0, 60
 
-A0_SEED, A0_N, A0_MAX_FALSE = 20261224, 20, 4
-A_DATE, A_SECTOR = "2016-01-01", (45.0, 105.0)
-A_SIZES, A_SEEDS = (0.8, 0.7, 0.5), (1, 2, 3, 4, 5)
-A_TOL, A_MIN_COVER = 0.10, 4
-
-# Set from the results recorded in SKILL.md, Validation status.
-TIER = {"step": "failed", "breaks": "exploratory"}
+# Set from the results recorded in SKILL.md, Validation status. `step` has a tier for each use, in
+# step_limits.json.
+TIER = {"breaks": "exploratory"}
 
 
 # --- pure statistics --------------------------------------------------------------------------
@@ -56,47 +56,29 @@ def windows(date: str) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
     return d - pd.DateOffset(months=12), d, d + pd.DateOffset(months=12)
 
 
-def step_ratios(daily: pd.DataFrame, date: str) -> np.ndarray:
-    """After/before ratio for each refit, from daily normalised means (day, refit, value)."""
-    a, d, b = windows(date)
-    piv = daily.pivot(index="day", columns="refit", values="value")
-    pre, post = piv[(piv.index >= a) & (piv.index < d)], piv[(piv.index >= d) & (piv.index < b)]
-    if pre.empty or post.empty:
-        raise Stop(3, f"no normalised days on one side of {date}")
-    return (post.mean() / pre.mean()).to_numpy()
+def pick_controls(target: dict, monitors: list[dict], lim: dict) -> tuple[list[dict], list[str]]:
+    """Monitors of the same pollutant at the right distance, with a reason for each one dropped."""
+    used, dropped = [], []
+    for m in monitors:
+        d = float(stepcore.km(target["lat"], target["lon"], m["lat"], m["lon"]))
+        if m["id"] == target["id"]:
+            why = "the target"
+        elif m["param"] != target["param"]:
+            why = f"another pollutant ({m['param']})"
+        elif not lim["min_km"] <= d <= lim["max_km"]:
+            why = f"{d:.0f} km away, outside {lim['min_km']}-{lim['max_km']} km"
+        else:
+            used.append({**m, "km": d})
+            continue
+        dropped.append(f"{m['id']}: {why}")
+    return used, dropped
 
 
-def summarise(ratios: np.ndarray) -> dict:
-    lo, mid, hi = np.percentile(ratios, [5, 50, 95])
-    return {"ratio": float(mid), "lo": float(lo), "hi": float(hi)}
-
-
-def excludes_one(s: dict) -> bool:
-    return s["lo"] > 1 or s["hi"] < 1
-
-
-def placebo_dates() -> list[str]:
-    days = pd.date_range("2014-01-01", "2017-12-31", freq="D")
-    pick = np.random.default_rng(A0_SEED).choice(len(days), A0_N, replace=False)
-    return [f"{days[i]:%Y-%m-%d}" for i in sorted(pick)]
-
-
-def score_a(rows: list[dict]) -> dict:
-    out = {}
-    for size in A_SIZES:
-        r = [x for x in rows if x["true"] == size]
-        near = sum(abs(x["ratio"] - size) <= A_TOL for x in r)
-        cover = sum(x["lo"] <= size <= x["hi"] for x in r)
-        out[size] = {"n": len(r), "within": near, "covers": cover,
-                     "pass": len(r) == len(A_SEEDS) and near == len(r) and cover >= A_MIN_COVER}
-    return out
-
-
-def inject(df: pd.DataFrame, factor: float, date: str, lo: float, hi: float) -> pd.DataFrame:
-    out = df.copy()
-    hit = in_sector(out["wd"], lo, hi) & (out["local"] >= pd.Timestamp(date))
-    out.loc[hit, "value"] *= factor
-    return out
+def step_tier(lim: dict, param: str, unit: str, mean_before: float, sector) -> str:
+    """The tested tier, for the kind of series the test used; anything else is untested."""
+    if param != NO2 or unit.strip().lower() != PPB or not mean_before >= MIN_PPB:
+        return "failed"
+    return lim["sector" if sector else "all"]["tier"]
 
 
 # --- data -------------------------------------------------------------------------------------
@@ -110,9 +92,7 @@ def load(path: str, tz: str, sector=None, exclude=()) -> tuple[pd.DataFrame, dic
     counts = {"joined": len(df)}
     df = df[~df["calm"] & ~df["variable"]].dropna(subset=["value", "ws", "wd", *MET])
     counts["with all weather"] = len(df)
-    for a, b in exclude:
-        # The last named day is left out too.
-        df = df[(df["local"] < a) | (df["local"] >= b + pd.Timedelta(days=1))]
+    df = _without(df, exclude)
     counts["after exclusions"] = len(df)
     if sector:
         df = df[in_sector(df["wd"], *sector)]
@@ -122,12 +102,84 @@ def load(path: str, tz: str, sector=None, exclude=()) -> tuple[pd.DataFrame, dic
     return df.reset_index(drop=True), meta, counts
 
 
+def load_limits(path: str | None = None) -> dict:
+    with open(path or LIMITS) as fh:
+        return json.load(fh)
+
+
+def _codes(c: pd.Series) -> pd.Series:
+    """AQS method codes as three digits: a CSV round trip turns 074 into 74."""
+    n = pd.to_numeric(c, errors="coerce")
+    return n.map(lambda v: f"{int(v):03d}", na_action="ignore").astype(object)
+
+
+def _read_joined_monitor(path: str, tz: str) -> dict:
+    d, meta = mwind.read_joined(path)
+    mon = meta.get("monitor", {})
+    if not {"site_id", "poc", "parameter_code", "lat", "lon"} <= set(mon):
+        raise Stop(2, f"{path} does not name its monitor; join it from bayou reference rows")
+    df = pd.DataFrame({"utc": d["hour_utc"].dt.tz_localize(None),
+                       "local": d["hour_utc"].dt.tz_convert(tz).dt.tz_localize(None), "value": d["value"]})
+    for c in ("ws", *MET):
+        if c in d:
+            df[c] = d[c]
+    # Light and variable winds have no direction worth using.
+    df["wd"] = d["wd"].where(~d["calm"] & ~d["variable"])
+    if "method_code" in d:
+        df["mc"] = _codes(d["method_code"])
+    return {"id": f"{mon['site_id']}-{mon['poc']}", "lat": float(mon["lat"]), "lon": float(mon["lon"]),
+            "param": str(mon["parameter_code"]), "unit": mon.get("unit", ""), "df": df, "meta": meta}
+
+
+def read_monitors(paths: str, tz: str) -> list[dict]:
+    """Every monitor in comma-separated files: each written by `weather` or monitor-wind `join`, or holding
+    bayou reference rows.
+
+    Reference files are read as one table, because EPA's downloads come one calendar year to a file and
+    every window spans two or more.
+    """
+    out, ref = [], []
+    for path in paths.split(","):
+        with open(path) as fh:
+            is_joined = fh.readline().startswith("#")
+        if is_joined:
+            out.append(_read_joined_monitor(path, tz))
+        else:
+            ref.append(path)
+    return out + (_read_ref_monitors(",".join(ref), tz) if ref else [])
+
+
+def _read_ref_monitors(paths: str, tz: str) -> list[dict]:
+    # A column that only some of the files have is missing, not empty, in the others.
+    raw = mwind._read_ref_rows(paths).fillna("")
+    if "duration" in raw:
+        raw = raw[raw["duration"].str.upper().isin(["", "1 HOUR"])]
+    utc = pd.to_datetime(raw["sample_start_utc"], utc=True)
+    local = utc.dt.tz_convert(tz).dt.tz_localize(None)
+    if "sample_start_local" in raw:
+        # The monitor's own clock, where given: controls can be in another time zone.
+        local = pd.to_datetime(raw["sample_start_local"].str[:16], errors="coerce").fillna(local)
+    df = pd.DataFrame({"utc": utc.dt.tz_localize(None), "local": local,
+                       "value": pd.to_numeric(raw["value"], errors="coerce")})
+    if "method_code" in raw:
+        df["mc"] = _codes(raw["method_code"])
+    out = []
+    for (site, poc, param), d in df.groupby([raw["site_id"], raw["poc"], raw["parameter_code"]]):
+        first = raw.loc[d.index[0]]
+        d = d.dropna(subset=["value"]).drop_duplicates("utc").sort_values("utc").reset_index(drop=True)
+        out.append({"id": f"{site}-{poc}", "lat": mwind._float(first.get("latitude")),
+                    "lon": mwind._float(first.get("longitude")), "param": param,
+                    "unit": first.get("unit", ""), "df": d, "meta": {}})
+    return out
+
+
 def coverage(df: pd.DataFrame, date: str) -> dict:
     a, d, b = windows(date)
     pre, post = df[(df["local"] >= a) & (df["local"] < d)], df[(df["local"] >= d) & (df["local"] < b)]
     return {"hours before": len(pre), "hours after": len(post),
             "months before": pre["local"].dt.to_period("M").nunique(),
             "months after": post["local"].dt.to_period("M").nunique(),
+            "mean before": float(pre["value"].mean()) if len(pre) else float("nan"),
             "raw ratio": float(post["value"].mean() / pre["value"].mean()) if len(pre) and len(post)
             else float("nan")}
 
@@ -235,15 +287,18 @@ def normalise(df: pd.DataFrame, out: str, tag: str, seed: int, start, end,
 
 # --- commands ---------------------------------------------------------------------------------
 
-def tier_line(cmd: str) -> str:
-    t = TIER[cmd]
-    return ("UNVALIDATED: this method failed its pre-declared test (SKILL.md)." if t == "failed"
+def tier_line(t: str) -> str:
+    return (f"UNVALIDATED: the test covered only hourly NO2 averaging {MIN_PPB:g} ppb or more (SKILL.md)." if t == "failed"
             else f"Evidence tier: {t} (SKILL.md, Validation status).")
 
 
 CAVEAT = ("A step on a date is not a cause: an instrument change, or another source in the same "
           "direction, gives the same step. A lead, not evidence of a violation "
           "(La. R.S. 30:2383.10).")
+
+
+SCOPE = ("Tested only at monitors with 3 or more controls and an airport weather station within 25 km; "
+         "remote monitors were not tested.")
 
 
 def _emit(out: str, name: str, lines: list[str], data: dict) -> None:
@@ -279,6 +334,21 @@ def cmd_health(a) -> int:
     return 0
 
 
+def _add_codes(out: pd.DataFrame, path: str, mon: dict) -> pd.DataFrame:
+    """Put the monitor's AQS method codes back on joined hours, so `step` can refuse a changed instrument."""
+    raw = mwind._read_ref_rows(path)
+    if "method_code" not in raw:
+        return out
+    raw = raw[(raw["site_id"] == str(mon.get("site_id"))) & (raw["poc"] == str(mon.get("poc")))
+              & (raw["parameter_code"] == str(mon.get("parameter_code")))
+              & pd.to_numeric(raw["value"], errors="coerce").notna()]
+    if raw.empty:
+        raise Stop(2, f"{path} has no rows for the monitor in the joined file")
+    codes = pd.DataFrame({"hour_utc": pd.to_datetime(raw["sample_start_utc"], utc=True),
+                          "method_code": raw["method_code"]}).drop_duplicates("hour_utc")
+    return out.drop(columns="method_code", errors="ignore").merge(codes, on="hour_utc", how="left")
+
+
 def _weather_noaa(a) -> int:
     """Pollutant rows joined to wind and weather from NOAA files, without monitor-wind's `join`."""
     if not a.pollutant:
@@ -291,6 +361,7 @@ def _weather_noaa(a) -> int:
     out = mwind.join(pol, wind).merge(hourly_met(obs), on="hour_utc", how="left")
     if out.empty:
         raise Stop(3, "no hour has both a pollutant value and wind")
+    out = _add_codes(out, a.pollutant, pmeta)
     pmeta["low_cost"] = bool(a.low_cost)
     src = {"kind": "noaa", "files": [os.path.basename(f) for f in a.noaa.split(",")],
            "km": round(km, 2)}
@@ -313,6 +384,8 @@ def cmd_weather(a) -> int:
     warn = mwind._station_gate(km, a.max_station_km, f"ASOS {st['id']} ({st['name']})")
     met = fetch_met(st["id"], df["hour_utc"].min(), df["hour_utc"].max())
     out = df.drop(columns=[c for c in MET if c in df]).merge(met, on="hour_utc", how="left")
+    if a.pollutant:
+        out = _add_codes(out, a.pollutant, mon)
     meta["weather"] = {"station": st["id"], "km": round(km, 2)}
     meta["warnings"] = sorted(set(meta.get("warnings", []) + warn))
     mwind.write_joined(out, meta, a.out)
@@ -330,22 +403,114 @@ def _spans(items) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
     return [tuple(pd.Timestamp(x) for x in i.split(":")) for i in items or []]
 
 
-def cmd_step(a) -> int:
-    df, meta, counts = load(a.data, a.tz, a.sector, _spans(a.exclude))
-    cov = coverage(df, a.date)
-    if min(cov["months before"], cov["months after"]) < 12 * MIN_COVER:
-        raise Stop(4, f"too few months with data around {a.date}: {cov}")
+def _without(df: pd.DataFrame, spans) -> pd.DataFrame:
+    for a, b in spans:
+        # The last named day is left out too.
+        df = df[(df["local"] < a) | (df["local"] >= b + pd.Timedelta(days=1))]
+    return df
+
+
+def _lacks_codes(df: pd.DataFrame, date: str) -> bool:
+    d = df[stepcore.slots(df["local"], date)[0] >= 0].dropna(subset=["value"])
+    return "mc" not in d or bool(d["mc"].isna().any())
+
+
+def _step_target(a, lim: dict) -> tuple[dict, list[str]]:
+    found = read_monitors(a.data, a.tz)
+    if len(found) != 1:
+        raise Stop(2, f"{a.data} holds {len(found)} monitors; give one: {', '.join(m['id'] for m in found)}")
+    t = found[0]
+    if a.sector and "wd" not in t["df"]:
+        raise Stop(2, "--sector needs wind in --data; run `weather` on it first")
+    t["df"] = _without(t["df"], _spans(a.exclude))
+    codes, warn = stepcore.method_codes(t["df"], a.date), []
+    if len(codes) > 1:
+        raise Stop(4, f"the instrument method changed inside the window (AQS codes {', '.join(codes)}); "
+                      "that alone can make a step")
+    if not codes:
+        warn.append("no method codes in --data; check that the instrument did not change")
+    elif _lacks_codes(t["df"], a.date):
+        warn.append("some hours in --data have no method code; check that the instrument did not change")
     s, _, e = windows(a.date)
-    daily = normalise(df, a.out, "step", a.seed, s, e)
-    r = summarise(step_ratios(daily, a.date))
+    if s < pd.Timestamp(LIMIT_YEARS[0]) or e > pd.Timestamp(LIMIT_YEARS[1]):
+        warn.append(f"the limits come from 2013-2018 and this window runs {s:%Y-%m-%d} to {e:%Y-%m-%d}; "
+                    "drift may differ, above all across 2020")
+    if a.sector and (a.sector[1] - a.sector[0]) % 360 != SECTOR_WIDTH:
+        warn.append(f"the sector limits come from {SECTOR_WIDTH}-degree sectors")
+    return t, warn
+
+
+def cmd_step(a) -> int:
+    lim = load_limits()
+    t, warn = _step_target(a, lim)
+    need = stepcore.ALL_HOURS
+
+    def change(df, side):
+        return (stepcore.log_change(df, a.date, stepcore.SECTOR_HOURS, side) if a.sector
+                else stepcore.log_change(df, a.date, need))
+
+    full, df, dropped = t["df"], t["df"], []
+    if a.sector:
+        df = df[in_sector(df["wd"], *a.sector)]
+    try:
+        if not stepcore.eligible(full, a.date, need):
+            raise stepcore.Refused(f"fewer than {stepcore.MIN_SLOTS} months with {need} hours on both sides")
+        raw = change(df, stepcore.SECTOR_TARGET)
+        near, dropped = pick_controls(t, read_monitors(a.controls, a.tz), lim)
+        ready = {}
+        for m in near:
+            m["df"] = _without(m["df"], _spans(a.exclude))
+            codes = stepcore.method_codes(m["df"], a.date)
+            if len(codes) > 1:
+                dropped.append(f"{m['id']}: method changed ({', '.join(codes)})")
+            elif not stepcore.eligible(m["df"], a.date, need):
+                dropped.append(f"{m['id']}: too few months with data")
+            else:
+                ready[m["id"]] = m
+        used, keep = [], stepcore.one_poc(ready)
+        dropped += [f"{i}: another monitor at this site is used" for i in ready if i not in keep]
+        for i in keep:
+            c = ready[i]["df"]
+            if a.sector:
+                c = c[c["utc"].isin(df["utc"])]
+            try:
+                used.append({"id": i, "km": ready[i]["km"], "log": change(c, stepcore.SECTOR_CONTROL)})
+            except stepcore.Refused as e:
+                dropped.append(f"{i}: {e}")
+        est = stepcore.adjust(raw, [u["log"] for u in used], lim["min_controls"])
+    except stepcore.Refused as e:
+        raise Stop(4, "\n  ".join([str(e), *(f"left out: {d}" for d in dropped)])) from e
+    uncoded = [u["id"] for u in used if _lacks_codes(ready[u["id"]]["df"], a.date)]
+    if uncoded:
+        warn.append(f"controls with hours lacking a method code: {', '.join(uncoded)}")
+    used.sort(key=lambda u: u["km"])
+    lo_hi = lim["sector" if a.sector else "all"]
+    ratio, lo, hi = stepcore.interval(est, (lo_hi["q05"], lo_hi["q95"]))
+    cov = coverage(df, a.date)
+    before = coverage(full, a.date)["mean before"]
+    tier = step_tier(lim, t["param"], t["unit"], before, a.sector)
+    shown = f"{ratio:.3f} (90% interval {lo:.3f} to {hi:.3f})"
+    reading = ["An interval that excludes 1 means more change than monitors usually drift, not that this source "
+               "did it.", "An interval that holds 1 does not show that nothing changed."]
+    if tier == "failed":
+        # Other series drift by other amounts: SO2 by far more than NO2.
+        lo = hi = None
+        shown = f"{ratio:.3f} (no interval: the limits come from the tested kind of series)"
+        reading = ["Without an interval this ratio cannot be told from ordinary drift."]
     where = f"wind {a.sector[0]:g}-{a.sector[1]:g} degrees" if a.sector else "all winds"
+    ctl = [{"id": u["id"], "km": round(u["km"], 1), "ratio": float(np.exp(u["log"]))} for u in used]
     _emit(a.out, "step", [
-        f"# Weather-normalised change at {a.date} ({where})", "", tier_line("step"), *_notes(meta), "",
-        f"- After/before ratio: {r['ratio']:.3f} (90% interval {r['lo']:.3f} to {r['hi']:.3f}), "
-        f"12 months each side, {N_REFITS} refits",
-        f"- Raw ratio, weather not removed: {cov['raw ratio']:.3f}",
-        f"- Hours: {counts}; {cov['hours before']} before, {cov['hours after']} after",
-        "", CAVEAT], {"date": a.date, "sector": a.sector, **r, "coverage": cov, "counts": counts})
+        f"# Change at {t['id']} across {a.date} ({where})", "", tier_line(tier),
+        *_notes(t["meta"]), *[f"WARNING: {w}" for w in warn], "",
+        f"- After/before ratio, beyond the change at the controls: {shown}",
+        f"- Raw ratio, nothing removed: {cov['raw ratio']:.3f}",
+        f"- Hours: {cov['hours before']} before, {cov['hours after']} after; mean before, all winds: "
+        f"{before:.1f} {t['unit']}",
+        f"- {len(ctl)} controls: " + "; ".join(f"{c['id']} ({c['km']:.0f} km, {c['ratio']:.3f})" for c in ctl),
+        *([f"- Left out: {'; '.join(dropped)}"] if dropped else []), "",
+        *reading, SCOPE, CAVEAT],
+        {"monitor": t["id"], "date": a.date, "sector": a.sector, "tier": tier, "ratio": ratio, "lo": lo, "hi": hi,
+         "raw_ratio": cov["raw ratio"], "coverage": cov, "controls": ctl, "dropped": dropped, "warnings": warn})
     return 0
 
 
@@ -356,7 +521,7 @@ def cmd_breaks(a) -> int:
     raw = _rscript(["breaks", os.path.join(a.out, "breaks-daily.csv"), str(a.min_weeks)])
     found = json.loads(raw)
     rows = [f"- {b['date']} (95% interval {b['lo']} to {b['hi']})" for b in found] or ["- none"]
-    _emit(a.out, "breaks", ["# Breakpoints in the weekly normalised series", "", tier_line("breaks"),
+    _emit(a.out, "breaks", ["# Breakpoints in the weekly normalised series", "", tier_line(TIER["breaks"]),
                             *_notes(meta), "", *rows, "",
                             "A smooth series still wanders, so the test finds more breaks than there "
                             "were events. Read a break only against a date known beforehand.",
@@ -364,55 +529,10 @@ def cmd_breaks(a) -> int:
     return 0
 
 
-def validate_a0(a) -> bool:
-    dates, res = placebo_dates(), {}
-    for tag, sector in (("a0-all", None), ("a0-sector", A_SECTOR)):
-        df, _, counts = load(a.data, a.tz, sector)
-        daily = normalise(df, a.out, tag, A0_SEED, "2013-01-01", "2019-01-01", a.refits)
-        rows = [{"date": d, **summarise(step_ratios(daily, d))} for d in dates]
-        n = sum(excludes_one(r) for r in rows)
-        res[tag] = {"counts": counts, "excludes_no_change": n, "rows": rows}
-        print(f"{tag}: interval excludes no change at {n} of {len(rows)}", flush=True)
-    ok = res["a0-all"]["excludes_no_change"] <= A0_MAX_FALSE
-    lines = [f"# A0 (false alarms): {'PASS' if ok else 'FAIL'}", ""]
-    for tag, r in res.items():
-        lines += [f"## {tag}: {r['excludes_no_change']} of {A0_N}", ""]
-        lines += [f"- {x['date']}: {x['ratio']:.3f} ({x['lo']:.3f} to {x['hi']:.3f})"
-                  + (" *" if excludes_one(x) else "") for x in r["rows"]] + [""]
-    _emit(a.out, "a0", lines, {"pass": ok, **res})
-    return ok
-
-
-def validate_a(a) -> bool:
-    df, _, counts = load(a.data, a.tz, A_SECTOR)
-    s, _, e = windows(A_DATE)
-    rows = []
-    for size in A_SIZES:
-        for seed in A_SEEDS:
-            daily = normalise(inject(df, size, A_DATE, *A_SECTOR), a.out,
-                              f"a-{size}-{seed}", seed, s, e, a.refits)
-            rows.append({"true": size, "seed": seed, **summarise(step_ratios(daily, A_DATE))})
-            print(rows[-1], flush=True)
-    sc = score_a(rows)
-    ok = all(v["pass"] for v in sc.values())
-    lines = [f"# A (recovery): {'PASS' if ok else 'FAIL'}", ""]
-    lines += [f"- true {k}: within 10 points {v['within']}/{v['n']}, covered {v['covers']}/{v['n']}, "
-              f"{'pass' if v['pass'] else 'fail'}" for k, v in sc.items()] + [""]
-    lines += [f"- {r['true']} seed {r['seed']}: {r['ratio']:.3f} ({r['lo']:.3f} to {r['hi']:.3f})"
-              for r in rows]
-    _emit(a.out, "a", lines, {"pass": ok, "score": {str(k): v for k, v in sc.items()},
-                              "rows": rows, "counts": counts})
-    return ok
-
-
 def cmd_validate(a) -> int:
-    if a.test == "london":
-        os.makedirs(a.out, exist_ok=True)
-        print(_rscript(["london", a.out, str(THREADS)]))
-        return 0
-    if not a.data:
-        raise Stop(2, "--data is needed")
-    return 0 if (validate_a0 if a.test == "a0" else validate_a)(a) else 1
+    os.makedirs(a.out, exist_ok=True)
+    print(_rscript(["london", a.out, str(THREADS)]))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -424,7 +544,8 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser("weather", help="add temperature, humidity and pressure to a joined file")
     w.add_argument("--joined", help="a file written by monitor-wind `join`")
     w.add_argument("--asos", help="ASOS station id, read from IEM")
-    w.add_argument("--pollutant", help="bayou reference-schema CSV, with --noaa")
+    w.add_argument("--pollutant", help="bayou reference-schema CSVs; with --joined, adds the "
+                                       "method codes that `step` checks")
     w.add_argument("--noaa", help="comma-separated NOAA global-hourly station-year CSVs")
     w.add_argument("--site"), w.add_argument("--poc"), w.add_argument("--param")
     w.add_argument("--low-cost", action="store_true", help="with --pollutant: not an FRM/FEM monitor")
@@ -433,25 +554,24 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--out", required=True)
     w.set_defaults(fn=cmd_weather)
 
-    def common(q, need_data=True):
-        q.add_argument("--data", required=need_data, help="a file written by `weather`")
-        q.add_argument("--tz", default="Etc/GMT+6", help="local standard time of the monitor")
-        q.add_argument("--out", required=True)
-
-    s = sub.add_parser("step", help="after/before ratio around one date")
+    s = sub.add_parser("step", help="after/before ratio around one date, against control monitors")
     b = sub.add_parser("breaks", help="breakpoints in the normalised series")
+    s.add_argument("--data", required=True, help="one monitor: a file written by `weather`, or bayou reference rows")
+    s.add_argument("--controls", required=True,
+                   help="comma-separated files of the same pollutant at monitors 20-300 km away")
+    s.add_argument("--date", required=True)
+    b.add_argument("--data", required=True, help="a file written by `weather`")
+    b.add_argument("--min-weeks", type=int, default=26)
+    b.add_argument("--seed", type=int, default=1)
     for q in (s, b):
-        common(q)
+        q.add_argument("--tz", default="Etc/GMT+6", help="local standard time, where the data do not give it")
         q.add_argument("--sector", type=_pair, help="LO,HI wind degrees, clockwise")
         q.add_argument("--exclude", action="append", help="YYYY-MM-DD:YYYY-MM-DD, both days left out")
-        q.add_argument("--seed", type=int, default=1)
-    s.add_argument("--date", required=True)
-    b.add_argument("--min-weeks", type=int, default=26)
+        q.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_step), b.set_defaults(fn=cmd_breaks)
     v = sub.add_parser("validate")
-    v.add_argument("test", choices=["a0", "a", "london"])
-    common(v, need_data=False)
-    v.add_argument("--refits", type=int, default=N_REFITS, help=argparse.SUPPRESS)
+    v.add_argument("test", choices=["london"])
+    v.add_argument("--out", required=True)
     v.set_defaults(fn=cmd_validate)
     return p
 

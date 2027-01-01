@@ -1,26 +1,31 @@
 ---
 name: monitor-normalise
-description: "Weather-normalised before/after change at a monitor around a dated event (control, shutdown, start-up). The step estimate FAILED validation and prints UNVALIDATED; use only to study or re-test the method. Needs R."
-argument-hint: health [--install] | weather --joined F --asos ID|--pollutant F --noaa F,F --out F | step --data F --date D [--sector LO,HI] [--exclude D1:D2] --out DIR | breaks --data F [--sector LO,HI] --out DIR | validate a0|a|london --data F --out DIR
+description: "Use to ask whether a monitor's NO2 changed after a dated event (control, shutdown, start-up) by more than monitors usually drift: a 12-month after/before ratio against control monitors with a tested 90% interval. Exploratory; SO2 and NO2 under 5 ppb print UNVALIDATED. Also breakpoints (needs R)."
+argument-hint: step --data F --controls F[,F] --date D [--sector LO,HI] [--exclude D1:D2] --out DIR | weather --joined F --asos ID [--pollutant F]|--pollutant F --noaa F,F --out F | breaks --data F [--sector LO,HI] --out DIR | health [--install] | validate london --out DIR
 allowed-tools: Bash, Read
 metadata:
   freshness-cadence: "annual"
   freshness-watch: "CRAN rmweather (0.2.63 pinned: rmw_train_model, rmw_normalise, data_london), ranger 0.18.0 and strucchange 1.6-0 in renv.lock; NOAA global-hourly bucket and ISD field codes; IEM ASOS request service (mesonet.agron.iastate.edu/cgi-bin/request/asos.py: data=tmpf,relh,alti, tz=Etc/UTC, day2 exclusive); monitor-wind joined-table columns; CAMRA (La. R.S. 30:2383.1 et seq.) and its pending challenge"
 ---
 
-# Weather-normalised change at a monitor
+# Change at a monitor around a dated event
 
-Concentrations move with wind, temperature and season, so a drop after a new control can be
-weather, and a real cut can be hidden by it. This skill fits a random forest to a monitor's hourly
-record using time and weather, predicts every hour again under weather drawn at random from the
-whole record, and compares the 12 months after a date with the 12 months before (after
-Grange & Carslaw 2019, with the forest settings of the authors' R package rmweather; unlike the
-package, only weather is resampled).
+A monitor's level moves every year with weather, traffic and the economy, so a drop after a new
+control may have nothing to do with it. `step` compares the 12 months after a date with the 12
+months before, subtracts the change that other monitors in the region saw, and gives an interval
+taken from how far monitors drift when nothing is known to have happened.
 
-**The step estimate failed its test.** It understates real changes, its intervals miss them, and it
-flags dates when nothing is known to have changed. `step` prints `UNVALIDATED`, and its ratio is
-never reported as a finding. The skill is kept so that the failure is on record and a corrected
-method can be tested against it.
+- An interval that excludes 1 means the monitor changed by more than monitors usually drift. It
+  does not say what caused the change.
+- It sees large changes only. Over all winds the ratio must fall below about 0.81 or rise above
+  about 1.18 before the interval excludes 1 (0.81 and 1.21 for one 60-degree wind sector). One
+  plant rarely moves an all-wind average that far: in development, halving the extra NO2 from one
+  60-degree sector changed it by 2% at the median and usually by under 7%. Use `--sector` toward
+  the plant.
+- An interval that holds 1 does not show that nothing changed.
+
+`breaks` is a separate tool: it looks for breakpoints in a random-forest weather-normalised series
+(after Grange & Carslaw 2019, with the forest settings of the authors' R package rmweather).
 
 ## Script
 
@@ -28,39 +33,135 @@ method can be tested against it.
 MN="uv run -q --no-project --with numpy --with pandas --with requests --with truststore \
     python3 ${CLAUDE_PLUGIN_ROOT}/skills/monitor-normalise/mnorm.py"
 
-$MN health --install      # restore the R packages in renv.lock to ~/.cache/bayou-lab/R (needs R)
+# Hourly rows, one file per calendar year: the target, then every monitor within 300 km of it
+AQS="python3 -I ${BAYOU_ROOT:-../bayou}/skills/public-air-monitors/aqs.py airdata --file hourly_42602"
+$AQS --year 2015 --state LA --county 121 --site 0001 --out t2015.csv      # and 2016, 2017
+$AQS --year 2015 --near 30.50,-91.21 --radius-km 300 --out c2015.csv      # and 2016, 2017
 
-# 1. Add weather: to a monitor-wind joined file (IEM), or to bayou rows with NOAA station files
-$MN weather --joined joined.csv --asos BTR --out data.csv
-$MN weather --pollutant so2.csv --noaa 72232013970_2011.csv,72232013970_2012.csv --out data.csv
+# The change around one date, all winds
+$MN step --data t2015.csv,t2016.csv,t2017.csv --controls c2015.csv,c2016.csv,c2017.csv \
+    --date 2016-06-01 --out step/
 
-# 2. The change around one date, or breakpoints over the whole record
-$MN step   --data data.csv --date 2012-03-18 --sector 45,105 --out step/
+# One wind sector: add wind to the target first, from NOAA station files or from IEM
+$MN weather --pollutant t2015.csv,t2016.csv,t2017.csv \
+    --noaa 72232013970_2015.csv,72232013970_2016.csv,72232013970_2017.csv --out data.csv
+$MN weather --joined joined.csv --asos BTR --pollutant t2015.csv,t2016.csv,t2017.csv --out data.csv
+$MN step --data data.csv --controls c2015.csv,c2016.csv,c2017.csv --date 2016-06-01 \
+    --sector 45,105 --out step/
+
+# Breakpoints over the whole record (needs R)
+$MN health --install      # restore the R packages in renv.lock to ~/.cache/bayou-lab/R
 $MN breaks --data data.csv --sector 45,105 --out breaks/
-
-# Validation
-$MN validate a0 --data data.csv --out a0/      # also: a, london
+$MN validate london --out london/
 ```
 
-Exit codes: 1 a test failed, 2 usage, 3 no data, 4 a gate refused (station too far, or fewer than
-9 months with data on one side), 5 a source is down or R is missing.
+Exit codes: 2 usage, 3 no data, 4 refused (see below), 5 a source is down or R is missing.
 
+- **The yearly NO2 file is about 27 MB**, over `aqs.py`'s 25 MB stop, and a window needs two or three
+  of them. Tell the user the total, and add `--yes` only after they agree. Each is downloaded once.
+- **`--data`** holds one monitor: bayou reference rows, or a file written by `weather`. With
+  `weather --joined`, give `--pollutant` too: a joined file has no method codes, and without them
+  `step` can only warn about an instrument change, not refuse it.
+- **`--controls`** holds the same pollutant at monitors 20-300 km away, in one or more files with
+  any number of monitors each. Give every monitor in that range, not a selection. The run lists the
+  ones it used and why it left others out.
+- **`step` refuses** (exit 4) with fewer than 3 usable controls, fewer than 9 of 12 months with
+  data on both sides, or more than one AQS method code in the window. One sector also needs 500
+  hours in it on each side at the target and 375 at each control. A refusal lists the controls left
+  out and why.
+- **Outside the tested kind of series** (SO2, or NO2 under 5 ppb) `step` prints the ratio with no
+  interval, because the limits come from NO2 and SO2 drifts far more.
+- **`--exclude`** drops days, such as a start-up period, from the target and the controls.
+- **`--tz`** is used only where the rows carry no local time. The default is Central standard time.
 - NOAA files: `https://noaa-global-hourly-pds.s3.amazonaws.com/<year>/<station id>.csv`, 5-7 MB a
   year. Use them when IEM does not answer. A station's id can change partway through a record.
 - The station-distance gate is `monitor-wind`'s: a warning past 10 km, refusal past 25 km.
-- One `step` takes minutes and up to about 1 GB of memory. It uses half the cores; set
+- `breaks` takes minutes and up to about 1 GB of memory. It uses half the cores; set
   `MNORM_THREADS` for fewer.
-- If a package fails to build with `library 'emutls_w' not found`, R is pointing at an older
+- If an R package fails to build with `library 'emutls_w' not found`, R is pointing at an older
   compiler's folder. Put a corrected `FLIBS` line in a file and name it in `R_MAKEVARS_USER`.
+
+## How `step` works
+
+1. **Change at each monitor.** A regression with a log link and variance proportional to the mean:
+   hour of day, weekday, day of year, and a term for "after the date". Months are 12 slots counted
+   from the date, and a slot counts only if both sides have 500 hours (20 for one sector).
+2. **Controls.** The median log change at the control monitors is subtracted, one monitor per site.
+   For a sector, controls are read at the hours when the target's wind was in it.
+3. **Interval.** The estimate minus the 95th and 5th percentiles of the errors this method made at
+   development monitors on dates with no known event (`step_limits.json`).
+
+There are no weather terms: in development they made the errors 13% wider. The controls carry the
+region's weather instead. For the same reason `step` does not need R.
 
 ## Validation status
 
-| Subcommand | Tier |
+| Use | Tier |
 |---|---|
-| `step` | `failed` (A0 and A, 2026-12-24); prints `UNVALIDATED` |
+| `step`, hourly NO2 averaging 5 ppb or more, all winds | `exploratory` (passed a held-out test, 2027-01-01) |
+| `step`, the same, one 60-degree wind sector | `exploratory` (passed a held-out test, 2027-01-01) |
+| `step`, SO2, other pollutants, or NO2 under 5 ppb | never scored; prints `UNVALIDATED` |
 | `breaks` | `exploratory` (no test scores it) |
 
-### Pass rule (declared 2026-12-24)
+`step` stays `exploratory` after passing because this combination of parts is ours and not a
+published method. Version 1 of `step`, a random forest, failed on 2026-12-24; its record is below.
+
+### Version 2 of `step`: pass rule (frozen 2027-01-01, before any held-out value was read)
+
+**Held-out set.** NO2 monitors, 2013-2018, outside the 24 states used to build the method. One date
+per monitor, drawn with a fixed seed from its eligible month starts. Kept if the mean in the 12
+months before is 5 ppb or more, with one method code, 3 or more controls and an airport station that
+reports wind within 25 km. Port Allen is left out because version 1 used it. Fewer than 60 monitors:
+INCOMPLETE.
+
+- **(H1) Coverage.** With no step added, the 90% interval holds 1 at 85% or more of monitors, and at
+  80% or more of those outside California.
+- **(H2) Usefulness.** With every "after" hour multiplied by 0.7, the interval lies wholly below 1
+  at 80% or more of monitors.
+- **(H3) Plume-only cut.** In one random 60-degree sector per monitor, cut by half only the part
+  above the controls' median for that hour. Pass if the median error is 3 points or less and the
+  interval holds the true ratio at 85% or more.
+- **One sector** is scored separately, with its own limits, on H1 and H2.
+- A refusal or failed fit on a drawn monitor counts as a miss.
+
+### Version 2: results (2027-01-01, scored once): PASS
+
+| | Needed | All winds, 177 monitors | One 60-degree sector, 124 monitors |
+|---|---|---|---|
+| H1 interval holds 1 | 85% | 168 (94.9%; 91.0 to 97.1) | 115 (92.7%; 86.0 to 97.0) |
+| H1 outside California | 80% | 89 of 95 (93.7%) | 76 of 84 (90.5%) |
+| H2 30% cut flagged | 80% | 172 (97.2%; 93.6 to 98.8) | 121 (97.6%; 93.6 to 100) |
+| H3 interval holds the truth | 85% | 168 (94.9%; 91.0 to 97.1) | not scored |
+| H3 median error | 3 points | 0.005 points | not scored |
+
+The second pair of figures is a 90% range from resampling states, since neighbours share controls.
+It was not part of the rule. The 177 monitors are in 23 states, 82 of them in California and 5 in
+Louisiana. In the sector test, 53 were left out for too few hours or months in the sector.
+
+**Reading it.**
+
+- **H1 is the only independent evidence.** This regression makes fitted and observed totals agree on
+  each side of the date, so H3's small error follows almost from algebra and its coverage repeats
+  H1. H2 follows from the width of the interval.
+- **Remote monitors were not tested.** Every scored monitor had an airport weather station within
+  25 km. In development the interval held 1 at 91.5% for 115 monitors with one and at 57.6% for 10
+  without. The second figure is weak, mostly three monitors in one Utah oil and gas basin.
+- **The all-wind intervals were on the wide side** at these monitors: they held 1 more often than
+  the 90% they aim for.
+- **Known in advance:** some dates with "no event" had real local changes, which count as misses;
+  monitors and dates are not independent; and nothing here covers 2020. `step` warns when a window
+  falls outside 2013-2018.
+- **No real case is shown.** An example was to be a monitor within 10 km of a plant whose
+  stack-monitored NOx fell by 500 tons or more at a dated closure or control, not already scored.
+  None of 38 candidates qualified; the largest fall was 222 tons.
+
+## Version 1 of `step`: failed 2026-12-24, no longer in the script
+
+Version 1 fitted a random forest to time and weather, predicted every hour again under weather drawn
+from the whole record, and compared the two years. `breaks` still uses that forest. The rule and
+results are kept as they were written; `validate a0` and `validate a` went with the method.
+
+### Version 1: pass rule (declared 2026-12-24)
 
 **Estimate.** The ratio of the weather-normalised mean in the 12 months after a date to the mean
 in the 12 months before it, with a 90% interval from 50 refits.
@@ -90,7 +191,7 @@ Weaknesses known in advance:
 - At a true false-alarm rate of 10%, 20 independent dates would pass A0 about 96% of the time.
   These dates share data, so A0 is a weaker check than 20 separate series would be.
 
-### Choices the rule left open (fixed 2026-12-24, before any hourly pollutant value was read)
+### Version 1: choices the rule left open (fixed 2026-12-24, before any hourly pollutant value was read)
 
 - **Forest.** ranger, called directly with the settings rmweather's `rmw_train_model` passes to it
   (300 trees, minimum node size 5, default variables per split), leaving out variable importance,
@@ -115,7 +216,7 @@ Weaknesses known in advance:
 - The code is checked on made-up data first. Each scored test is run once on the real series and
   recorded here whatever it shows.
 
-### Results (2026-12-24, each scored test run once): FAIL
+### Version 1: results (2026-12-24, each scored test run once): FAIL
 
 Data: 49,277 joined hours of NO2, one instrument method (FRM 074) in all six years, of which
 38,208 had full weather and 9,500 were in the 45-105 degree sector. Weather came from NOAA's copy of
@@ -152,9 +253,6 @@ seasonal cycle and year-end dips that rmweather's does not (weekly correlation 0
 for NOx). Each 12-month window holds every season once, so this may matter little to the ratio, but
 that was not tested. The failure belongs to this skill's version, not to rmweather itself.
 
-A corrected method is a new test: its rule must be written first, and it needs a series other than
-this one.
-
 **(C) Demonstration, unscored and `UNVALIDATED`.** SO2, one method (FEM 100) throughout; ratios with
 90% intervals.
 
@@ -177,13 +275,20 @@ this one.
 
 The direction agrees with the documented controls. The sizes and intervals come from the method
 that failed above and must not be quoted as the plant's effect.
+
 ## How it can mislead
 
-- The estimate understates change (test A). A ratio near 1 does not show that nothing changed.
-- A change of instrument, method or siting also makes a step. Check the monitor's AQS method codes
-  across the date first.
+- A ratio near 1 does not show that nothing changed. Cuts smaller than about 20% usually cannot be
+  told from ordinary drift.
+- A change of instrument or siting also makes a step. `step` refuses a changed method code and warns
+  when the rows carry none, but it cannot see a moved inlet or a new road.
 - A step on a date is not a cause. Anything else that changed at the same time, at any source in
   the same direction, gives the same step.
-- "Weather removed" is a model's claim. Weather and emission signals cannot be fully separated.
+- Controls near the same event, or hit by one of their own, hide or invent a change. Read the list
+  of controls and their ratios in the output.
+- Picking the date, sector or controls after seeing the series makes a false alarm likely. The
+  tested rate holds for one date and one sector chosen beforehand.
+- `breaks` rests on the forest that understated change in version 1's test A, and a smooth series
+  still wanders. Read a break only against a date known beforehand.
 - Under La. R.S. 30:2383.10, monitoring data cannot by itself show that a stationary source is in
   violation. The output is a lead, not evidence of a violation.
