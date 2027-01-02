@@ -1,6 +1,7 @@
 ---
 name: complaint-trace
 description: "Use to trace an air complaint back to candidate sources: the wind cone behind the complainant's place and hour, ERIC release points inside it, and a HYSPLIT backward ensemble. Leads, not violation evidence."
+argument-hint: health | cone (--time T --lat LAT --lon LON|--incident F) [--station ID|--wind-file F] --out DIR | hysplit (--time T --lat LAT --lon LON|--incident F) [--yes-download] --out DIR | testset CMD --data-dir D | validate cone|hysplit --data-dir D
 allowed-tools: Bash, Read
 metadata:
   freshness-cadence: "annual"
@@ -9,7 +10,92 @@ metadata:
 
 # Complaint trace
 
-(Full skill text to be written; see the Validation status below for what is declared.)
+Given when and where someone noticed an odor, smoke or dust, this skill lists the facilities the
+air could have passed over on its way to them. It covers Louisiana: release points come from LDEQ's
+ERIC inventory and wind stations from the state's ASOS network.
+
+**How far to trust it.** The method is untested in practice. Its Louisiana test scored 5 complaints
+and the cone held the confirmed source in 1 of them, too few to show whether it works or not. Use
+the list to decide what to ask or check next, never to say who caused a complaint.
+
+- **`cone`** is the first step. It draws a wedge upwind of the complaint from measured wind in the
+  complaint hour and the hour before: 30 degrees either side, as far as the wind travels in 2 hours
+  (3-25 km). It gives no answer when the air was calm, variable or shifting.
+- **`hysplit`** is for when the cone gives no answer, or the likely source is more than 10 km away.
+  It runs NOAA's HYSPLIT backward from the complaint (27 members at each of two start heights) and
+  lists the facilities any member passed within 2 km of in the first 3 hours.
+
+## Script
+
+```bash
+CT="uv run -q --no-project --with numpy --with pandas --with scipy --with matplotlib \
+    --with requests --with truststore --with xlrd \
+    python3 ${CLAUDE_PLUGIN_ROOT}/skills/complaint-trace/ctrace.py"
+
+$CT health                                   # wind, ERIC, HYSPLIT and weather archive reachable?
+
+# 1. the wind cone (time is Louisiana local time unless it carries an offset)
+$CT cone --time "2024-10-01 14:30" --lat 30.2266 --lon -93.2174 --out trace/
+$CT cone --incident LOG/incidents/ID.json --out trace/     # a bayou:incident-log record
+
+# 2. HYSPLIT, when the cone has no answer
+$CT hysplit --time "2024-10-01 14:30" --lat 30.2266 --lon -93.2174 --out trace/
+```
+
+These lines split `$CT` into words as bash does; in zsh, run them through `bash -c` or a script.
+
+- **Time** must be the complainant's own observation time, known to the hour. Ask for it if the
+  record gives only a date, "morning" or the time the report was filed.
+- **Place** is where the complainant was, as coordinates. Do not use the investigator's position or
+  the facility's address, which put the facility at the point by construction.
+- **Wind** comes from a cached AQS wind monitor within 10 km, else the nearest ASOS station.
+  `--station ID` or `--wind-file F` (a `bayou-lab:monitor-wind` joined file) overrides it. A station
+  more than 10 km away adds a warning. Past 25 km `cone` refuses unless `--max-station-km` is
+  raised; say so if you raise it.
+- **Run traces one at a time.** IEM, which serves the ASOS wind, answers HTTP 429 to parallel
+  requests, and the script's 10-second spacing works only within one run.
+- **`--sensor-input`** adds the CAMRA block. Pass it when the complaint rests on a low-cost sensor.
+- **HYSPLIT** is installed by the user (NOAA ARL; the unregistered version is enough). Set
+  `HYSPLIT_DIR` to its folder. Each trace needs about 250 MB of NAM 12 km weather. Without
+  `--yes-download` the command prints the exact size and stops: tell the user the size and pass the
+  flag only once they agree. Files are kept in `--met-dir` and reused.
+
+Exit codes: 1 a test failed, 2 usage, 3 no data or no HYSPLIT, 4 a gate refused (station too far,
+download too large, frozen test sheet), 5 a source is down or a test is INCOMPLETE.
+
+`testset` and `validate` rebuild and score the test described under Validation status. Tracing a
+complaint does not need them.
+
+## Reading the output
+
+Each command writes a report (`cone.md`, `hysplit.md`) with the same table as CSV and JSON;
+`hysplit` adds a map, `hysplit-members.png`.
+
+| Status | Meaning |
+|---|---|
+| `inside` | a release point lies in the cone |
+| `near` | just outside it: up to 45 degrees off the axis, or up to 25% past the reach |
+| `outside` | in the search radius (25 km) but not upwind by this wind |
+| `at point` | within 0.3 km of the complaint, where a bearing means nothing |
+| `no answer` | no cone could be drawn; facilities are listed by distance only |
+| `passed near`, `not passed near` | the HYSPLIT equivalents; "any member" is a generous rule |
+
+Report these together:
+
+- the complaint time in local time and UTC, the wind in each hour, and the station and its distance;
+- every facility inside, not only the expected one, and how many there are;
+- the facility the complainant suspects, whatever its status;
+- any `far` flag (over 10 km) and any warning at the top of the report;
+- the tier line.
+
+Word it as the tool does: "a release point of X lies inside the upwind cone for that hour". A
+facility outside the cone is not cleared, and one that is missing from ERIC cannot appear at all.
+
+**Privacy.** Distances and bearings to known facilities are enough to work out where the
+complainant was, and the HYSPLIT map marks the spot. Before sharing a report, get the complainant's
+agreement or share only the facility names and statuses. Both commands also send the coordinates
+to LDEQ's ERIC server, which returns the release points near them. If the complainant does not want
+LDEQ to receive their location, use a nearby cross street and say so in the report.
 
 ## Validation status
 

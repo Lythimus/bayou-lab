@@ -25,6 +25,8 @@ from build_case import footprint
 
 THRESHOLDS = (0.05, 0.1, 0.25, 0.5, 1.0)
 WET = 0.1  # ft of depth at a cell's lowest point; this overstates the wet part of a cell
+COVERED = 0.1  # ft the lowest point of a cell outside the outline must move to count as filled over
+LEFT_OUT = "#e3b505"
 DIRECTIONS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 
 
@@ -67,10 +69,12 @@ def main():
     if not core.any():
         print("WARNING: no cells 300 ft inside the fill; check cell elevations by hand")
 
-    changed = ~np.isclose(d["low0"], d["low1"], atol=0.001)
-    valid = np.isfinite(d["wse0"]) & np.isfinite(d["wse1"]) & np.isfinite(d["low0"])
+    valid = np.all([np.isfinite(d[k]) for k in ("wse0", "wse1", "low0", "low1")], axis=0)
+    # A cell that loses its low ground to the edge of the fill holds rain on the pad, not the flood
+    # beside it. HEC-RAS interpolates low points, so a tiny shift does not mean that.
+    covered = valid & ~inside & (np.abs(d["low1"] - d["low0"]) > COVERED)
     depth0, depth1 = d["wse0"] - d["low0"], d["wse1"] - d["low1"]
-    outside = valid & ~inside & ~changed
+    outside = valid & ~inside & ~covered
     wet = outside & ((depth0 > WET) | (depth1 > WET))
     rise = d["wse1"] - d["wse0"]
     distance = np.array([outline.distance(Point(p)) if w else np.nan for p, w in zip(d["xy"], wet)])
@@ -102,6 +106,9 @@ def main():
                            ((0, 200), (200, 1000), (1000, 2500), (2500, 5000), (5000, 1e9))},
         "by_direction_within_2500ft": {
             n: table(wet & (sector == i) & (distance < 2500)) for i, n in enumerate(DIRECTIONS)},
+        "left_out_beside_fill": {
+            "cells": int(covered.sum()), "acres": acres(covered),
+            "note": f"outside the outline, but the lowest point moved over {COVERED} ft; not in any figure here"},
         "newly_deeper_than_0.5ft_acres": acres(outside & ~already & (depth1 > 0.5)),
         "no_longer_deeper_than_0.5ft_acres": acres(outside & already & (depth1 <= 0.5)),
     }
@@ -117,10 +124,10 @@ def main():
             "note": "check diagnose.py: an isolated rise at a struggling solver cell is noise"}
     (cfg.out / "compare.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
-    draw(cfg, d, outline, np.where(wet, rise, 0.0))
+    draw(cfg, d, outline, np.where(wet, rise, 0.0), covered)
 
 
-def draw(cfg, d, outline, value):
+def draw(cfg, d, outline, value, covered):
     """Change in max WSE, each pixel taking its nearest cell."""
     with h5py.File(cfg.geometry("control"), "r") as f:
         rings = [f[f"{c.AREAS}/{c.text(r['Name'])}/Perimeter"][:] for r in f[f"{c.AREAS}/Attributes"][:]]
@@ -148,6 +155,10 @@ def draw(cfg, d, outline, value):
         cmap = ListedColormap(colors)
         ax.imshow(image, extent=(left, right, bottom, top), cmap=cmap,
                   norm=BoundaryNorm(edges, cmap.N), interpolation="nearest")
+        if covered.any():
+            left_out = np.ma.masked_where(~(modeled & covered[nearest]), np.ones(len(points))).reshape(gx.shape)
+            ax.imshow(left_out, extent=(left, right, bottom, top), cmap=ListedColormap([LEFT_OUT]),
+                      interpolation="nearest")
         ax.fill(ring[:, 0], ring[:, 1], facecolor="#8a8984", edgecolor="black", lw=1.2)
         ax.set_xlim(left, right)
         ax.set_ylim(bottom, top)
@@ -159,6 +170,8 @@ def draw(cfg, d, outline, value):
         ax.plot([sx, sx + length], [sy, sy], color="black", lw=3)
         ax.text(sx, sy + 0.012 * (top - bottom), f"{length:,} ft", fontsize=9)
         handles = [Patch(color=col, label=lab) for col, lab in zip(colors, labels)][::-1]
+        if covered.any():
+            handles.append(Patch(color=LEFT_OUT, label="partly filled, left out"))
         handles.append(Patch(facecolor="#8a8984", edgecolor="black", label=f"fill to {cfg.pad:g} ft"))
         ax.legend(handles=handles, title="Peak water level, fill vs control",
                   loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False)

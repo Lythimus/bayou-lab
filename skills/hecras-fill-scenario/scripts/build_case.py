@@ -13,6 +13,7 @@ import h5py
 import numpy as np
 import rasterio
 from rasterio.features import geometry_mask
+from rasterio.windows import Window
 from ras_commander.terrain import RasTerrain
 from shapely.geometry import mapping
 from shapely.ops import unary_union
@@ -116,8 +117,10 @@ def build(cfg, case, outline, source_tif):
             raise SystemExit(f"decide what happens to these structures first: {undecided}")
 
     stage.mkdir(parents=True)
+    # The flow HDF is kept: wind or rain grids imported from raster files exist only there, and a
+    # run without them finishes normally on the wrong weather.
     shutil.copytree(cfg.source, dest, ignore=shutil.ignore_patterns(
-        "*.p[0-9][0-9].hdf", "*.g[0-9][0-9].hdf", "*.u[0-9][0-9].hdf", "*.computeMsgs*",
+        "*.p[0-9][0-9].hdf", "*.g[0-9][0-9].hdf", "*.computeMsgs*",
         "*.data_errors.txt", "*.bco[0-9][0-9]", "*.b[0-9][0-9]", "*.x[0-9][0-9]", "_compute_*"))
     shutil.copy2(cfg.geometry_hdf, cfg.geometry(case))
     if case == "fill":
@@ -146,36 +149,56 @@ def build(cfg, case, outline, source_tif):
 
     # The control goes through the same rebuild, so both cases get overviews made the same way.
     terrain = (dest / cfg.terrain_hdf).parent
+    # Reused word for word: text generated from the raster names its units and projection in a
+    # different dialect from the one HEC-RAS stores.
+    with h5py.File(cfg.source / cfg.terrain_hdf, "r") as f:
+        projection = c.text(f.attrs["Projection"])
     shutil.rmtree(terrain)
     hecras = cfg.ras_exe.parent
     # ras-commander looks only in the older "HEC\HEC-RAS\<version>" layout.
     RasTerrain._get_hecras_path = staticmethod(lambda version: hecras)
-    RasTerrain.create_terrain_from_rasters(
-        [staged], terrain, terrain_name=terrain_name, units="Feet", hecras_version="7.0")
+    # Called in two steps because create_terrain_from_rasters stops the build after 10 minutes and
+    # has no setting for it; a terrain of a billion cells or more can need longer.
+    terrain.mkdir(parents=True)
+    (terrain / "Projection.prj").write_text(projection, encoding="utf-8")
+    RasTerrain.create_terrain_hdf(
+        [staged], terrain / f"{terrain_name}.hdf", terrain / "Projection.prj", units="Feet",
+        hecras_version="7.0", timeout_seconds=c.MAX_SECONDS)
 
     built = terrain / cfg.terrain_tif
     with rasterio.open(built) as r:
         if (r.shape, r.transform) != (profile_shape(source_tif)):
             raise SystemExit("rebuilt terrain is on a different grid")
-        difference = np.abs(r.read(1) - data)
+        # In bands: whole-raster differences need about four copies of the terrain in memory.
+        worst = 0.0
+        for top in range(0, r.height, 2048):
+            rows = min(2048, r.height - top)
+            band = r.read(1, window=Window(0, top, r.width, rows))
+            worst = max(worst, float(np.abs(band - data[top:top + rows]).max()))
         factors = r.overviews(1)
-    stats["max_difference_from_expected_ft"] = float(difference.max())
+    stats["max_difference_from_expected_ft"] = worst
     if stats["max_difference_from_expected_ft"] > 0.001:
         raise SystemExit(f"rebuilt terrain differs from the intended one: {stats}")
 
     if case == "fill":
-        core_area = pad_area.buffer(-300)
-        shares = {}
+        shares, too_coarse = {}, []
         for level, factor in enumerate(factors):
             with rasterio.open(built, overview_level=level) as r:
+                # An overview pixel blends ground up to three quarters of a pixel beyond its own
+                # edge, so nearer the outline than this a correct pad still shows lower values.
+                core_area = pad_area.buffer(-max(300, 1.5 * max(r.res)))
                 if core_area.is_empty:
-                    break
+                    too_coarse.append(factor)
+                    continue
                 core = geometry_mask([mapping(core_area)], r.shape, r.transform, invert=True)
                 values = r.read(1)[core]
             values = values[values != nodata]
             if values.size:
                 shares[factor] = round(float((values >= cfg.pad - 0.1).mean()), 4)
+            else:
+                too_coarse.append(factor)
         stats["share_at_pad_by_overview"] = shares
+        stats["overviews_too_coarse_to_check"] = too_coarse
         if any(v < 0.999 for v in shares.values()):
             raise SystemExit(f"an overview still holds old ground: {shares}")
         if not shares:

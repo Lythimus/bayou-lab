@@ -2,11 +2,11 @@
 name: hecras-fill-scenario
 description: "Use when someone with a HEC-RAS 2D model asks what filling or developing a parcel does to flooding nearby: runs with-fill and without-fill cases and compares them. Needs Windows or a Windows VM."
 compatibility: Requires Windows or a VM running Windows (HEC-RAS does the terrain build, simulation and map export), an installed HEC-RAS, uv with Python 3.11 (pins in requirements.txt), and the user's own HEC-RAS 2D project files.
-argument-hint: config.json inspect | control | fill  (build_case.py); run_case.py, compare.py, diagnose.py, export_maps.py take the same config
+argument-hint: config.json inspect | control | fill  (build_case.py); run_case.py, compare.py, diagnose.py, export_maps.py take the same config; strip_tables.py SOURCE.hdf OUT.hdf
 allowed-tools: Bash, Read
 metadata:
   freshness-cadence: "semiannual"
-  freshness-watch: "HEC-RAS 7.x releases and its project/HDF layout (the group paths in scripts/common.py, Results/Unsteady/Summary attributes, compute-message text matched by diagnose.py); ras-commander API (RasTerrain.create_terrain_from_rasters, the private RasTerrain._get_hecras_path patched in build_case.py, RasCmdr.compute_plan, RasProcess.store_maps, RasTcu.status)"
+  freshness-watch: "HEC-RAS 7.x releases and its project/HDF layout (the group paths in scripts/common.py, Results/Unsteady/Summary attributes, compute-message text matched by diagnose.py); ras-commander API (RasTerrain.create_terrain_hdf, the private RasTerrain._get_hecras_path patched in build_case.py, RasCmdr.compute_plan, RasProcess.store_maps, RasTcu.status)"
 ---
 
 # HEC-RAS fill scenario
@@ -27,9 +27,30 @@ parish, the applicant's engineer or the permitting agency, not a drainage study.
   delivered maximum water surface within 0.1 ft at 95% of wet cells, and its volume accounting
   error is within 0.1 percentage point of the author's run. A fill case is only as trustworthy as
   the control that passes this.
-- **Last result:** none. The scripts ran end to end on one model on a Windows 11 laptop with
-  HEC-RAS 7.0.2 and ras-commander 0.124.0, but the control was not compared with the model
-  author's results, so the pass rule has not been tested.
+- **Last result (2027-01-01): met as scored, with a doubt about the volume half.** A public Louisiana
+  Watershed Initiative model (80,413 cells, no structures, built in 6.1) was run in HEC-RAS 6.1 on
+  Windows 11 with ras-commander 0.124.0. Scripted control against the author's results:
+  - Water level: 99.8% of wet cells within 0.1 ft. Met.
+  - Volume error: 0.267% against 0.322%, 0.055 point apart. Met on the percentage HEC-RAS reports,
+    which has no sign. The errors themselves have opposite signs (-20,293 and +24,511 acre-feet);
+    counted with signs they are 0.589 point apart and the rule is not met. The rule did not say which
+    to use; the scoring script, written before the run, used the reported percentage.
+  - The author's project recomputed in 6.1 without the scripts: 99.8% and 0.312%, same sign as the
+    author's. The cause of the sign change is not known, and the scripts have not been ruled out. No run was
+    repeated to see how much the 6.1 volume error varies by itself.
+  - In 7.0.2, scripted and unscripted runs agree at 99.9% of wet cells, both with a 0.004% volume error.
+  - The largest differences from the author (up to 106 ft, 35 neighboring cells) are a momentary spike in
+    the author's own run that no rerun repeats.
+  - Unexplained: the lowest elevation of 0.6% of cells moved by more than 0.01 ft (at most 0.81 ft),
+    equally in both versions, although the rebuilt terrain raster was identical.
+  - The solver hit its iteration limit at about a quarter of the time steps in every run, the author's
+    included, in both versions. The troubled cells lie far from the test pad below.
+- **Fill case (2027-01-02, HEC-RAS 7.0.2): sensible, accuracy not tested.** An invented 281-acre, 9 ft pad
+  was set across the path of the storm surge in the same model. All nine expectations written before the
+  run were met: the pad was in place, water rose on the side the surge came from (0.54 ft on average over
+  the nearest three rows of cells, at most 0.67 ft) and fell on the sheltered side (0.31 ft), 99.9% of wet cells
+  over 5 miles away changed by less than 0.1 ft, and the exported maps matched the model's cells. One
+  model and one pad; nobody has an independent answer to compare it with.
 - **Per-run gates, not validation:** `compare.py` refuses to report unless both runs finish with
   a volume accounting error of 1 % or less and every model cell more than 300 ft inside the fill
   sits at pad height; `build_case.py` refuses unless the rebuilt terrain and its overviews hold
@@ -46,7 +67,7 @@ parish, the applicant's engineer or the permitting agency, not a drainage study.
 - An outline polygon (GeoJSON, one feature, in the model's coordinate system, feet) and a pad elevation in the model's vertical datum. `bayou:parish-assessor-gis` can supply a parcel footprint as GeoJSON; it comes in WGS84, so reproject it to the model's coordinate system before use.
 - Disk space of roughly 1 GB or more per case, and run time that depends on the model (a 125,000-cell, 24-hour plan took about 21 minutes per case on a recent 8-core laptop).
 
-Tested with HEC-RAS 7.0.2 and ras-commander 0.124.0. Other versions are untested.
+Tested with HEC-RAS 6.1 and 7.0.2 and ras-commander 0.124.0. Other versions are untested.
 
 ## Before starting
 
@@ -58,10 +79,10 @@ Tested with HEC-RAS 7.0.2 and ras-commander 0.124.0. Other versions are untested
 
 ## Settings
 
-Copy `${CLAUDE_PLUGIN_ROOT}/skills/hecras-fill-scenario/assets/config.example.json` into the user's working folder (never into the plugin) and fill it in. Every script takes it as its first argument; relative paths in it resolve against the config's folder.
+Copy `${CLAUDE_PLUGIN_ROOT}/skills/hecras-fill-scenario/assets/config.example.json` into the user's working folder (never into the plugin) and fill it in. Every script except `strip_tables.py` takes it as its first argument; relative paths in it resolve against the config's folder.
 
 - `source_project`: a working copy of the project. It is only read.
-- `geometry_hdf`: a geometry HDF **without** cell and face property tables. HEC-RAS builds the tables from the terrain at compute time when they are missing; existing ones describe the old ground. `inspect` reports whether tables exist, and the build refuses if they do. If they do, make a copy of the project and clear the hydraulic tables in HEC-RAS (RAS Mapper or the geometry preprocessor) to get a table-free HDF. That step has not been scripted or tested here, so verify it with `compare.py`'s fill-in-place guard.
+- `geometry_hdf`: a geometry HDF **without** cell and face property tables. HEC-RAS builds the tables from the terrain at compute time when they are missing; existing ones describe the old ground. `inspect` reports whether tables exist, and the build refuses if they do. If they do, `H strip_tables.py model.g01.hdf model-no-tables.g01.hdf` (`H` is defined under Workflow) writes a copy without them and leaves the original alone; point `geometry_hdf` at the copy. HEC-RAS 6.1 and 7.0.2 rebuilt the tables from such a copy of one model. `compare.py`'s fill-in-place guard still checks the result.
 - `terrain_hdf` and `terrain_raster`: the terrain layer the geometry uses. Only a single-raster terrain without existing modifications is supported, with the raster named `<terrain HDF name>.<layer>.tif` as HEC-RAS names it.
 
 ## Workflow
@@ -73,13 +94,14 @@ S="${CLAUDE_PLUGIN_ROOT}/skills/hecras-fill-scenario"
 H() { uv run -q --no-project --python 3.11 --with-requirements "$S/requirements.txt" python "$S/scripts/$1" "${@:2}"; }
 ```
 
-Do not add `-I` or `-P`: the scripts import each other (`common`, `build_case`), and both flags drop the script's own folder from the import path. Calling by path without them keeps the working folder off the import path. The tested setup was a pip virtual environment with the same pins; the uv call has not itself been run on Windows yet.
+Do not add `-I` or `-P`: the scripts import each other (`common`, `build_case`), and both flags drop the script's own folder from the import path. Calling by path without them keeps the working folder off the import path. The same uv call has run on Windows 11 from PowerShell; the bash form above has not. In PowerShell, give the shortcut another name: `H` there already means `Get-History` and wins over a function.
 
 1. **Inspect.** `H build_case.py config.json inspect`. Report the ground elevations, acres and fill volume. A large depth of fill or an outline off the expected spot usually means a wrong datum or coordinate system.
 2. **Decide on structures** (see below) and record each decision in the config.
 3. **Build both.** `H build_case.py config.json control`, then `H build_case.py config.json fill`.
 4. **Run both**, one at a time, in the background: `H run_case.py config.json fill`, then `H run_case.py config.json control`.
-5. **Compare.** `H compare.py config.json` writes `compare.json`, `change_near.png` and `change_whole.png`.
+   A terrain build or a run is stopped after 6 hours (`MAX_SECONDS` in `common.py`); raise it for a slower model.
+5. **Compare.** `H compare.py config.json` writes `compare.json`, `change_near.png` and `change_whole.png`. Cells outside the outline whose low ground the fill covers are left out of every figure, drawn in yellow and counted under `left_out_beside_fill`; report the count if it is not zero.
 6. **Optional:** `H export_maps.py config.json` for depth and water-level GeoTIFFs.
 7. **Report** (see below).
 
@@ -107,6 +129,10 @@ HEC-RAS can report success on a run that is useless. Check all of these before q
 **If a run fails**, run `diagnose.py`. The worst cells, when they first appear, and the nearest structure usually point at the cause: a buried culvert, a filled inlet, a sliver cell at the fill edge. Change one thing, keep the failed folder under a new name, and note it. Do not tune solver settings or roughness to get a pass. After a few failed attempts, stop and tell the user what is failing.
 
 **If you write your own terrain edit**, write a new raster. Editing a copy in place leaves the old ground in its overviews, which HEC-RAS carries into the terrain and uses for larger cells.
+
+**Some overviews may go unchecked.** On a large terrain the coarsest overview pixels can be wider than the pad and blend in ground around it, so the fill build cannot judge them. It lists them under `overviews_too_coarse_to_check`. `compare.py` still checks that the model's own cells sit at pad height, except within 300 ft of the outline.
+
+**Keep the flow HDF (`.uNN.hdf`).** Wind or rain grids imported from raster files can exist only there, and HEC-RAS finishes normally without them. The build copies it; do not re-import event conditions in a case folder.
 
 **Build the control the same way.** HEC-RAS makes overviews differently from other software, also outside the outline, so comparing a rebuilt fill terrain against the original terrain mixes two changes.
 

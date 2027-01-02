@@ -10,6 +10,9 @@ from shapely.geometry import LineString, shape
 AREAS = "Geometry/2D Flow Areas"
 SUMMARY = "Results/Unsteady/Output/Output Blocks/Base Output/Summary Output/2D Flow Areas"
 CASES = ("control", "fill")
+# Without an explicit limit ras-commander gives up on HEC-RAS 7 after two hours and reports a
+# healthy long run as failed.
+MAX_SECONDS = 6 * 3600
 
 
 class Config:

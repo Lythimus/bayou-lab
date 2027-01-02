@@ -22,7 +22,7 @@ def main():
     if RasTcu.status(ras_object=ras).accepted is False:
         raise SystemExit("HEC-RAS terms are not accepted. The user must open HEC-RAS and accept them.")
     started = time.time()
-    RasCmdr.compute_plan(cfg.plan, ras_object=ras, force_rerun=True)
+    RasCmdr.compute_plan(cfg.plan, ras_object=ras, force_rerun=True, max_runtime=c.MAX_SECONDS)
     record = {"case": case, "wall_clock_seconds": round(time.time() - started),
               "produced_hdf": hdf.exists()}
     errors = cfg.case_dir(case) / f"{cfg.name}.p{cfg.plan}.data_errors.txt"
